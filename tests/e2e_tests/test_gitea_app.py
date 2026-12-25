@@ -1,6 +1,6 @@
 import os
 import time
-from datetime import datetime
+from uuid import uuid4
 
 import requests
 
@@ -16,8 +16,8 @@ log_level = os.environ.get("LOG_LEVEL", "INFO")
 setup_logger(log_level)
 logger = get_logger()
 
-def _missing_gitea_tool_results(repo_api_url, pr_number, headers):
-    """Check the description and the comments for the default tools' final output."""
+def _missing_gitea_command_results(repo_api_url, pr_number, headers):
+    """Check the description and the comments for the default commands' final output."""
     response = requests.get(
         f"{repo_api_url}/pulls/{pr_number}",
         headers=headers,
@@ -51,7 +51,7 @@ def test_e2e_run_gitea_app():
     repo_name = 'pr-agent-tests'
     owner = 'codiumai'
     base_branch = "main"
-    new_branch = f"gitea_app_e2e_test-{datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}"
+    new_branch = f"gitea_app_e2e_test-{uuid4().hex}"
     get_settings().config.git_provider = "gitea"
 
     headers = None
@@ -87,7 +87,8 @@ def test_e2e_run_gitea_app():
         response = requests.post(
             f"{gitea_url}/api/v1/repos/{owner}/{repo_name}/branches",
             headers=headers,
-            json=branch_data
+            json=branch_data,
+            timeout=30,
         )
         response.raise_for_status()
         branch_created = True
@@ -99,7 +100,8 @@ def test_e2e_run_gitea_app():
 
         response = requests.get(
             f"{gitea_url}/api/v1/repos/{owner}/{repo_name}/contents/{FILE_PATH}?ref={new_branch}",
-            headers=headers
+            headers=headers,
+            timeout=30,
         )
         file_data = {
             "message": "Update cli_pip.py",
@@ -117,7 +119,8 @@ def test_e2e_run_gitea_app():
         response = write_file(
             f"{gitea_url}/api/v1/repos/{owner}/{repo_name}/contents/{FILE_PATH}",
             headers=headers,
-            json=file_data
+            json=file_data,
+            timeout=30,
         )
         response.raise_for_status()
 
@@ -131,25 +134,26 @@ def test_e2e_run_gitea_app():
         response = requests.post(
             f"{gitea_url}/api/v1/repos/{owner}/{repo_name}/pulls",
             headers=headers,
-            json=pr_data
+            json=pr_data,
+            timeout=30,
         )
         response.raise_for_status()
         pr = response.json()
         pr_number = pr['number']
 
-        missing_tools = ["/describe", "/review", "/improve"]
+        missing_commands = ["/describe", "/review", "/improve"]
         for i in range(NUM_MINUTES):
-            logger.info("Waiting for the PR to get all the tool results...")
+            logger.info("Waiting for the PR to get all the command results...")
             time.sleep(60)
 
-            missing_tools = _missing_gitea_tool_results(
+            missing_commands = _missing_gitea_command_results(
                 f"{gitea_url}/api/v1/repos/{owner}/{repo_name}", pr_number, headers
             )
-            if not missing_tools:
+            if not missing_commands:
                 break
-            logger.info(f"Still waiting for {', '.join(missing_tools)} after {i + 1} minute(s)")
+            logger.info(f"Still waiting for {', '.join(missing_commands)} after {i + 1} minute(s)")
         else:
-            raise AssertionError(f"After {NUM_MINUTES} minutes, missing tool results: {', '.join(missing_tools)}")
+            raise AssertionError(f"After {NUM_MINUTES} minutes, missing command results: {', '.join(missing_commands)}")
 
         logger.info(f"Cleaning up: closing PR and deleting branch {new_branch}")
 
@@ -157,14 +161,16 @@ def test_e2e_run_gitea_app():
         response = requests.patch(
             f"{gitea_url}/api/v1/repos/{owner}/{repo_name}/pulls/{pr_number}",
             headers=headers,
-            json=close_data
+            json=close_data,
+            timeout=30,
         )
         response.raise_for_status()
         pr_number = None
 
         response = requests.delete(
             f"{gitea_url}/api/v1/repos/{owner}/{repo_name}/branches/{new_branch}",
-            headers=headers
+            headers=headers,
+            timeout=30,
         )
         response.raise_for_status()
         branch_created = False
@@ -180,7 +186,8 @@ def test_e2e_run_gitea_app():
                     response = requests.patch(
                         f"{gitea_url}/api/v1/repos/{owner}/{repo_name}/pulls/{pr_number}",
                         headers=headers,
-                        json={'state': 'closed'}
+                        json={'state': 'closed'},
+                        timeout=30,
                     )
                     response.raise_for_status()
                 except Exception as cleanup_error:
@@ -190,7 +197,8 @@ def test_e2e_run_gitea_app():
                 try:
                     response = requests.delete(
                         f"{gitea_url}/api/v1/repos/{owner}/{repo_name}/branches/{new_branch}",
-                        headers=headers
+                        headers=headers,
+                        timeout=30,
                     )
                     response.raise_for_status()
                 except Exception as cleanup_error:

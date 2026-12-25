@@ -15,10 +15,11 @@ formatting tweaks.
 
 import pytest
 
-import pr_agent.algo.pr_processing as pr_processing
+from pr_agent.algo import pr_processing
 from pr_agent.algo.git_patch_processing import (
     decouple_and_convert_to_hunks_with_lines_numbers,
     extract_hunk_lines_from_patch,
+    quote_diff_filename,
 )
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
 
@@ -75,6 +76,45 @@ def _make_file(filename="src/sample.py", patch=MULTI_HUNK_PATCH,
 # ---------------------------------------------------------------------------
 # decouple_and_convert_to_hunks_with_lines_numbers
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("filename", "label"), [
+    ("src/app.py", "'src/app.py'"),
+    (" src/app.py ", "' src/app.py '"),
+    ("src/app.py\n", r'"src/app.py\n"'),
+    (r"src/app.py\n", r"'src/app.py\n'"),
+    ("src/a'b.py", "'src/a'b.py'"),
+    ("src/中文\u3000.py", r'"src/中文\u3000.py"'),
+    ("src/中文\n.py", r'"src/中文\n.py"'),
+])
+def test_diff_renderers_preserve_filename_identity(filename, label):
+    file = _make_file(filename=filename)
+    assert quote_diff_filename(filename) == label
+
+    numbered = decouple_and_convert_to_hunks_with_lines_numbers(file.patch, file)
+    excerpt, _ = extract_hunk_lines_from_patch(file.patch, filename, 2, 2, "right")
+    handler = FakeTokenHandler(prompt_tokens=0)
+    extended, _, _ = pr_processing.pr_generate_extended_diff([{"files": [file]}], handler, False)
+    _, packed, remaining, included = pr_processing.generate_full_patch(
+        False, {filename: {"patch": file.patch, "tokens": 10, "edit_type": EDIT_TYPE.MODIFIED}},
+        10000, [filename], handler, hard_token_budget=10000,
+    )
+
+    for rendered in (numbered, excerpt, extended[0], packed[0], pr_processing._unreadable_file_notice(file)):
+        assert rendered.lstrip("\n").split("\n", 1)[0] == f"## File: {label}"
+    assert remaining == []
+    assert included == [filename]
+    file.edit_type = EDIT_TYPE.DELETED
+    assert decouple_and_convert_to_hunks_with_lines_numbers(file.patch, file) == (
+        f"\n\n## File {label} was deleted\n"
+    )
+
+
+def test_multiline_filename_cannot_create_a_second_file_header():
+    filename = "src/app.py\n## File: 'other.py'"
+    rendered = decouple_and_convert_to_hunks_with_lines_numbers(MULTI_HUNK_PATCH, _make_file(filename))
+    assert sum(line.startswith("## File: ") for line in rendered.splitlines()) == 1
+    assert rendered.splitlines()[2] == r'''## File: "src/app.py\n## File: 'other.py'"'''
 
 
 class TestDecoupleAndConvertToHunks:
@@ -154,6 +194,22 @@ class TestDecoupleAndConvertToHunks:
         assert "@@ -1,3 +1,4 @@" in out
         assert "__new hunk__" in out
 
+    @pytest.mark.parametrize("whitespace", ["  ", "\t"])
+    def test_preserves_trailing_whitespace_before_old_hunk(self, whitespace):
+        patch = f"@@ -1 +1 @@\n-old\n+new{whitespace}\n"
+        out = decouple_and_convert_to_hunks_with_lines_numbers(patch, _make_file(patch=patch))
+
+        assert f"1 +new{whitespace}\n__old hunk__" in out
+
+    @pytest.mark.parametrize("whitespace", ["  ", "\t"])
+    def test_preserves_trailing_whitespace_on_final_added_line(self, whitespace):
+        patch = f"@@ -0,0 +1 @@\n+value{whitespace}\n"
+        out = decouple_and_convert_to_hunks_with_lines_numbers(
+            patch, _make_file(patch=patch, edit_type=EDIT_TYPE.ADDED)
+        )
+
+        assert out.endswith(f"1 +value{whitespace}")
+
 
 # ---------------------------------------------------------------------------
 # extract_hunk_lines_from_patch
@@ -185,6 +241,25 @@ class TestExtractHunkLinesFromPatch:
             MULTI_HUNK_PATCH, "src/sample.py", line_start=2, line_end=3, side="right"
         )
         assert selected == "-line2\n+line2_new\n+line2b"
+
+    def test_right_side_range_spanning_multiple_hunks(self):
+        # Range 2..12 crosses the first hunk (new lines 1..4) and the second
+        # hunk (new lines 11..13); both must contribute lines.
+        full, selected = extract_hunk_lines_from_patch(
+            MULTI_HUNK_PATCH, "src/sample.py", line_start=2, line_end=12, side="right"
+        )
+        assert "@@ -1,3 +1,4 @@" in full
+        assert "@@ -10,3 +11,3 @@" in full
+        assert selected == "-line2\n+line2_new\n+line2b\n line3\n ctx_a\n-removed\n+added"
+
+    def test_left_side_range_spanning_multiple_hunks(self):
+        # Old-file numbering covers lines 1..3 and 10..12 across the two hunks.
+        full, selected = extract_hunk_lines_from_patch(
+            MULTI_HUNK_PATCH, "src/sample.py", line_start=2, line_end=12, side="left"
+        )
+        assert "@@ -1,3 +1,4 @@" in full
+        assert "@@ -10,3 +11,3 @@" in full
+        assert selected == "-line2\n line3\n ctx_a\n-removed\n ctx_b"
 
     def test_left_side_selects_from_old_line_numbers(self):
         # Old file numbering in first hunk starts at 1; "-line2" is old-line 2.
@@ -230,9 +305,20 @@ class TestExtractHunkLinesFromPatch:
         )
         assert full_raw.endswith("\n")
         assert sel_raw.endswith("\n")
-        # Trimmed variants are strict suffixes (no trailing whitespace).
-        assert full_stripped == full_raw.rstrip()
-        assert sel_stripped == sel_raw.rstrip()
+        # Default trimming removes only structural line terminators.
+        assert full_stripped == full_raw.rstrip("\r\n")
+        assert sel_stripped == sel_raw.rstrip("\r\n")
+
+    @pytest.mark.parametrize("whitespace", ["  ", "\t"])
+    def test_default_trimming_preserves_meaningful_trailing_whitespace(self, whitespace):
+        patch = f"@@ -1 +1 @@\n-old\n+new{whitespace}\n"
+
+        full, selected = extract_hunk_lines_from_patch(
+            patch, "src/sample.py", line_start=1, line_end=1, side="right"
+        )
+
+        assert full.endswith(f"+new{whitespace}")
+        assert selected.endswith(f"+new{whitespace}")
 
     @pytest.mark.parametrize("line_start, line_end", [
         ("", ""),
@@ -651,16 +737,16 @@ class TestTrailingDeletionOnlyHunk:
         return FilePatchInfo(base_file="a\nb\nc\n", head_file="", patch="",
                              filename="emptied.py", edit_type=EDIT_TYPE.MODIFIED)
 
-    def test_deletion_only_hunk_is_rendered_when_it_is_the_last_hunk(self):
+    @pytest.mark.parametrize("line", ["-a", "-b", "-c"])
+    def test_deletion_only_hunk_is_rendered_when_it_is_the_last_hunk(self, line):
         out = decouple_and_convert_to_hunks_with_lines_numbers(
             "@@ -1,3 +0,0 @@\n-a\n-b\n-c", self._file())
         assert "__old hunk__" in out
-        for line in ("-a", "-b", "-c"):
-            assert line in out
+        assert line in out
 
-    def test_deletion_only_hunk_is_rendered_when_another_hunk_follows(self):
+    @pytest.mark.parametrize("line", ["-a", "-b", "-c", "+added"])
+    def test_deletion_only_hunk_is_rendered_when_another_hunk_follows(self, line):
         out = decouple_and_convert_to_hunks_with_lines_numbers(
             "@@ -1,3 +0,0 @@\n-a\n-b\n-c\n@@ -10,2 +7,3 @@\n ctx\n+added", self._file())
         assert "__old hunk__" in out
-        for line in ("-a", "-b", "-c", "+added"):
-            assert line in out
+        assert line in out

@@ -5,7 +5,7 @@ from starlette.middleware import Middleware
 from starlette.testclient import TestClient
 from starlette_context.middleware import RawContextMiddleware
 
-import pr_agent.servers.gerrit_server as gerrit_server
+from pr_agent.servers import gerrit_server
 
 AUTH = ("admin", "s3cret")
 
@@ -62,3 +62,46 @@ def test_dispatch_an_ask_with_the_question_taken_from_msg(client):
 
     assert response.status_code == 200
     assert calls == [("p:refs/changes/1", "/ask why is this slow?")]
+
+
+@pytest.mark.parametrize("action", ["review", "describe", "improve"])
+def test_dispatch_a_supported_action(client, action):
+    http, calls = client
+
+    response = http.post(
+        f"/api/v1/gerrit/{action}",
+        json={"refspec": "refs/changes/1", "project": "p"},
+        auth=AUTH,
+    )
+
+    assert response.status_code == 200
+    assert calls == [("p:refs/changes/1", f"/{action}")]
+
+
+@pytest.mark.parametrize("action", ["reflect", "answer"])
+def test_reject_unsupported_action_before_constructing_an_agent(client, monkeypatch, action):
+    http, calls = client
+
+    def construct_agent():
+        raise AssertionError("PRAgent must not be constructed for an unsupported action")
+
+    monkeypatch.setattr(gerrit_server, "PRAgent", construct_agent)
+
+    response = http.post(
+        f"/api/v1/gerrit/{action}",
+        json={"refspec": "refs/changes/1", "project": "p"},
+        auth=AUTH,
+    )
+
+    assert response.status_code == 422
+    assert calls == []
+
+
+def test_openapi_lists_only_supported_actions(client):
+    http, _ = client
+
+    response = http.get("/openapi.json")
+
+    assert response.status_code == 200
+    action_schema = response.json()["components"]["schemas"]["Action"]
+    assert set(action_schema["enum"]) == {"review", "describe", "ask", "improve"}

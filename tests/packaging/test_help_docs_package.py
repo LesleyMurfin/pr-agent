@@ -17,7 +17,9 @@ import tomllib
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from pr_agent.tools.pr_help_message import _is_help_doc_included
+from packaging.specifiers import SpecifierSet
+
+from pr_agent.commands.pr_help_message import HELP_DOCS_SUFFIXES, _is_help_doc_included
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 RESOURCE_PREFIX = "pr_agent/_help_docs/"
@@ -41,25 +43,25 @@ if editable_target:
     site.addsitedir(editable_target)
 sys.path.append(os.environ["DEPENDENCY_PATH"])
 
-from pr_agent.tools import pr_help_message
-from pr_agent.tools.pr_help_message import PRHelpMessage
+from pr_agent.commands import pr_help_message
+from pr_agent.commands.pr_help_message import PRHelpMessage
 
 calls = []
 
 async def fake_retry(_prediction, *, model_type):
     calls.append(model_type)
-    assert "==file name==" in tool.vars["snippets"]
-    assert "/tools/review.md" in tool.vars["snippets"]
+    assert "==file name==" in command.vars["snippets"]
+    assert "/commands/review.md" in command.vars["snippets"]
     return "response: ok\nrelevant_sections: []"
 
 pr_help_message.retry_with_fallback_models = fake_retry
-tool = PRHelpMessage.__new__(PRHelpMessage)
-tool.git_provider = SimpleNamespace(pr_url="https://example.com/org/repo/pull/1")
-tool.ai_handler = SimpleNamespace()
-tool.question_str = "How does review work?"
-tool.return_as_string = False
-tool.vars = {"question": tool.question_str, "snippets": ""}
-asyncio.run(tool.run())
+command = PRHelpMessage.__new__(PRHelpMessage)
+command.git_provider = SimpleNamespace(pr_url="https://example.com/org/repo/pull/1")
+command.ai_handler = SimpleNamespace()
+command.question_str = "How does review work?"
+command.return_as_string = False
+command.vars = {"question": command.question_str, "snippets": ""}
+asyncio.run(command.run())
 
 root = pr_help_message._get_help_docs_root()
 documents = [path.as_posix() for path, _resource in pr_help_message._iter_help_docs(root)]
@@ -67,7 +69,7 @@ print(json.dumps({
     "module": pr_help_message.__file__,
     "root": str(root),
     "documents": documents,
-    "snippet_chars": len(tool.vars["snippets"]),
+    "snippet_chars": len(command.vars["snippets"]),
     "model_calls": len(calls),
 }))
 """
@@ -83,7 +85,7 @@ def walk(directory, prefix=""):
         relative = f"{prefix}/{child.name}" if prefix else child.name
         if child.is_dir():
             documents.extend(walk(child, relative))
-        elif child.is_file() and child.name.endswith(".md"):
+        elif child.is_file() and child.name.endswith((".md", ".mdx")):
             assert child.read_text(encoding="utf-8") is not None
             documents.append(relative)
     return documents
@@ -105,7 +107,9 @@ def _copy_repository(destination: Path) -> None:
     shutil.copytree(
         REPOSITORY_ROOT,
         destination,
-        ignore=shutil.ignore_patterns(".git", ".venv", "build", "dist", "__pycache__", ".pytest_cache"),
+        ignore=shutil.ignore_patterns(
+            ".git", ".venv", "build", "dist", "__pycache__", ".pytest_cache", "node_modules", ".docusaurus"
+        ),
     )
 
 
@@ -113,7 +117,8 @@ def _source_documents(repository: Path) -> set[str]:
     docs_root = repository / "docs" / "docs"
     return {
         document.relative_to(docs_root).as_posix()
-        for document in docs_root.rglob("*.md")
+        for suffix in HELP_DOCS_SUFFIXES
+        for document in docs_root.rglob(f"*{suffix}")
         if document.is_file()
     }
 
@@ -123,7 +128,7 @@ def _sdist_documents(sdist: Path) -> set[str]:
         return {
             name.split("/docs/docs/", 1)[1]
             for name in archive.getnames()
-            if "/docs/docs/" in name and name.endswith(".md")
+            if "/docs/docs/" in name and name.endswith(HELP_DOCS_SUFFIXES)
         }
 
 
@@ -132,7 +137,7 @@ def _wheel_documents(wheel: Path) -> set[str]:
         return {
             name.removeprefix(RESOURCE_PREFIX)
             for name in archive.namelist()
-            if name.startswith(RESOURCE_PREFIX) and name.endswith(".md")
+            if name.startswith(RESOURCE_PREFIX) and name.endswith(HELP_DOCS_SUFFIXES)
         }
 
 
@@ -202,8 +207,9 @@ def test_help_docs_distribution_contract(tmp_path):
     uv = shutil.which("uv")
     assert uv, "uv is required for the packaging regression"
     with (REPOSITORY_ROOT / "pyproject.toml").open("rb") as pyproject:
-        required_uv = tomllib.load(pyproject)["tool"]["uv"]["required-version"].removeprefix("==")
-    assert _run([uv, "--version"], cwd=tmp_path).stdout.startswith(f"uv {required_uv} ")
+        required_uv = tomllib.load(pyproject)["tool"]["uv"]["required-version"]
+    uv_version = _run([uv, "--version"], cwd=tmp_path).stdout.split()[1]
+    assert uv_version in SpecifierSet(required_uv)
 
     build_env = os.environ.copy()
     build_env["UV_CACHE_DIR"] = str(tmp_path / "uv-cache")
@@ -263,7 +269,8 @@ def test_help_docs_distribution_contract(tmp_path):
     strict_resource_root = strict_tree / RESOURCE_PREFIX.removesuffix("/")
     assert {
         document.relative_to(strict_resource_root).as_posix()
-        for document in strict_resource_root.rglob("*.md")
+        for document in strict_resource_root.rglob("*")
+        if document.is_file() and document.name.endswith(HELP_DOCS_SUFFIXES)
     } == expected_documents
 
     _replace_symlinks_with_hardlinks(strict_tree)
@@ -282,11 +289,12 @@ def test_help_docs_distribution_contract(tmp_path):
     first_direct_wheel = _build_wheel(uv, source_copy, tmp_path / "first-direct-wheel", build_env)
     assert _wheel_documents(first_direct_wheel) == expected_documents
 
-    removed_document = source_copy / "docs" / "docs" / "summary.md"
+    removed_name = "commands/improve.mdx"
+    removed_document = source_copy / "docs" / "docs" / removed_name
     assert removed_document.exists()
     removed_document.unlink()
     rebuilt_wheel = _build_wheel(uv, source_copy, tmp_path / "rebuilt-wheel", build_env)
-    assert _wheel_documents(rebuilt_wheel) == expected_documents - {"summary.md"}
+    assert _wheel_documents(rebuilt_wheel) == expected_documents - {removed_name}
 
 
 def test_lambda_image_materializes_only_help_markdown_in_shared_base():
@@ -297,10 +305,10 @@ def test_lambda_image_materializes_only_help_markdown_in_shared_base():
     assert f"{mount},rw" not in dockerfile
     assert f"{mount},readwrite" not in dockerfile
     assert "COPY docs/docs" not in dockerfile
-    assert "find /tmp/help-docs-source -type f -name '*.md'" in dockerfile
+    assert "find /tmp/help-docs-source -type f \\( -name '*.md' -o -name '*.mdx' \\)" in dockerfile
     assert 'test "$source_count" -gt 0' in dockerfile
     assert 'test "$destination_count" -eq "$source_count"' in dockerfile
-    assert "-type f ! -name '*.md' -print -quit" in dockerfile
+    assert "-type f ! -name '*.md' ! -name '*.mdx' -print -quit" in dockerfile
     assert "FROM base AS github_lambda" in dockerfile
     assert "FROM base AS gitlab_lambda" in dockerfile
 
@@ -336,3 +344,21 @@ def test_lambda_layout_loads_materialized_help_docs(tmp_path):
         document for document in expected_documents if _is_help_doc_included(PurePosixPath(document))
     }
     assert result["model_calls"] == 1
+
+
+def test_copy_repository_ignores_local_docs_build_artifacts(tmp_path, monkeypatch):
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "docs" / "docs").mkdir(parents=True)
+    (fake_repo / "docs" / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    (fake_repo / "docs" / "node_modules" / "pkg").mkdir(parents=True)
+    (fake_repo / "docs" / "node_modules" / "pkg" / "index.js").write_text("", encoding="utf-8")
+    (fake_repo / "docs" / ".docusaurus").mkdir(parents=True)
+    (fake_repo / "docs" / ".docusaurus" / "registry.js").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sys.modules[__name__], "REPOSITORY_ROOT", fake_repo)
+    destination = tmp_path / "copy"
+    _copy_repository(destination)
+
+    assert (destination / "docs" / "docs" / "guide.md").is_file()
+    assert not (destination / "docs" / "node_modules").exists()
+    assert not (destination / "docs" / ".docusaurus").exists()

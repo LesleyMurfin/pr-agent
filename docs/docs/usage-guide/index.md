@@ -1,7 +1,10 @@
-# Usage guide
+---
+title: "Usage guide"
+sidebar_position: 1
+---
 
 This section provides a detailed guide on how to use PR-Agent.
-It includes information on how to adjust PR-Agent configurations, define which tools will run automatically, and other advanced configurations.
+It includes information on how to adjust PR-Agent configurations, define which commands will run automatically, and other advanced configurations.
 
 - [Introduction](./introduction.md)
 - [Configuration File](./configuration_options.md)

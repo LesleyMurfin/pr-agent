@@ -1,3 +1,4 @@
+import runpy
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -12,6 +13,7 @@ def isolated_env(monkeypatch, tmp_path):
     """Detach every test from the host's env vars, CPU affinity, and real cgroup files."""
     monkeypatch.delenv("GUNICORN_WORKERS", raising=False)
     monkeypatch.delenv("GUNICORN_MAX_WORKERS", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
     monkeypatch.setattr(gunicorn_config.os, "sched_getaffinity", lambda pid: set(range(64)), raising=False)
     for attr in ("CGROUP_V2_CPU_MAX", "CGROUP_V1_CPU_QUOTA", "CGROUP_V1_CPU_PERIOD"):
         monkeypatch.setattr(gunicorn_config, attr, str(tmp_path / "missing"))
@@ -89,6 +91,13 @@ class TestAvailableCpus:
         monkeypatch.delattr(gunicorn_config.os, "sched_getaffinity", raising=False)
         monkeypatch.setattr(gunicorn_config.os, "cpu_count", lambda: None)
         assert gunicorn_config.available_cpus() == 1
+
+
+@pytest.mark.parametrize("port,expected", [(None, "3000"), ("", "3000"), ("8080", "8080")])
+def test_bind_uses_port_or_default(monkeypatch, port, expected):
+    if port is not None:
+        monkeypatch.setenv("PORT", port)
+    assert runpy.run_path(gunicorn_config.__file__)["bind"] == f"0.0.0.0:{expected}"
 
 
 class TestComputeWorkers:
@@ -178,6 +187,67 @@ def test_when_ready_freezes_gc(monkeypatch):
     monkeypatch.setattr(gunicorn_config.gc, "freeze", lambda: calls.append(True))
     gunicorn_config.when_ready(server=None)
     assert calls == [True]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_prepare_prometheus_provisions_state_or_propagates_error(monkeypatch, tmp_path, fail):
+    from pr_agent.telemetry import prometheus_multiproc
+
+    state_dir = tmp_path / "master-state"
+    settings = {
+        "OTEL.IS_ENABLED": True,
+        "OTEL.EXPORTER_TYPE": "prometheus",
+        "OTEL.PROMETHEUS_MULTIPROC_DIR": str(state_dir),
+    }
+    monkeypatch.setattr("pr_agent.config_loader.get_settings", lambda: SimpleNamespace(get=settings.get))
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", "")
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR")
+    if fail:
+        ensure = Mock(side_effect=RuntimeError("unsafe state directory"))
+        monkeypatch.setattr(prometheus_multiproc, "ensure_prometheus_multiproc_dir", ensure)
+        with pytest.raises(RuntimeError, match="unsafe state directory"):
+            gunicorn_config._prepare_prometheus()
+        ensure.assert_called_once_with(str(state_dir))
+    else:
+        gunicorn_config._prepare_prometheus()
+        assert state_dir.is_dir()
+        assert gunicorn_config.os.environ["PROMETHEUS_MULTIPROC_DIR"] == str(state_dir)
+
+
+@pytest.mark.parametrize("exporter_type", ["Prometheus", " prometheus "])
+def test_prepare_prometheus_accepts_padded_or_capitalised_exporter_type(monkeypatch, tmp_path, exporter_type):
+    state_dir = tmp_path / "master-state"
+    settings = {
+        "OTEL.IS_ENABLED": True,
+        "OTEL.EXPORTER_TYPE": exporter_type,
+        "OTEL.PROMETHEUS_MULTIPROC_DIR": str(state_dir),
+    }
+    monkeypatch.setattr("pr_agent.config_loader.get_settings", lambda: SimpleNamespace(get=settings.get))
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", "")
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR")
+
+    gunicorn_config._prepare_prometheus()
+
+    assert state_dir.is_dir()
+    assert gunicorn_config.os.environ["PROMETHEUS_MULTIPROC_DIR"] == str(state_dir)
+
+
+@pytest.mark.parametrize("is_enabled", [False, "FALSE", "off", "no"])
+def test_prepare_prometheus_skips_state_when_telemetry_is_off(monkeypatch, tmp_path, is_enabled):
+    state_dir = tmp_path / "master-state"
+    settings = {
+        "OTEL.IS_ENABLED": is_enabled,
+        "OTEL.EXPORTER_TYPE": "prometheus",
+        "OTEL.PROMETHEUS_MULTIPROC_DIR": str(state_dir),
+    }
+    monkeypatch.setattr("pr_agent.config_loader.get_settings", lambda: SimpleNamespace(get=settings.get))
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", "")
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR")
+
+    gunicorn_config._prepare_prometheus()
+
+    assert not state_dir.exists()
+    assert "PROMETHEUS_MULTIPROC_DIR" not in gunicorn_config.os.environ
 
 
 def _fake_prometheus_client(monkeypatch):

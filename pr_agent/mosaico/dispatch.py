@@ -12,17 +12,25 @@ Three paths:
 Inbound text may be a whole forwarded conversation, one part per turn: "{role}: {content}".
 
 Capture is DEFENSIVE everywhere: get_settings().get("data", {}).get("artifact", "")
-(several tool paths never set it, and handle_request swallows exceptions -> False).
-route_and_run NEVER raises; on failure/empty it returns an honest fallback string."""
+(several command paths never set it, and handle_request swallows exceptions -> False).
+route_and_run_result NEVER raises; on failure/empty it returns an honest fallback string."""
 import asyncio
-import ipaddress
 import re
-import socket
-from typing import NamedTuple, Optional
-from urllib.parse import urljoin, urlparse
+from collections import deque
+from typing import NamedTuple
 
 import aiohttp
 
+from pr_agent.agent.request_policy import RequestOutcome
+from pr_agent.algo.language_handler import build_language_file_matcher
+from pr_agent.algo.url_safety import (
+    MAX_SAFE_REDIRECTS,
+    with_safe_redirects,
+)
+from pr_agent.algo.url_safety import (
+    url_is_safe as _url_is_safe,
+)
+from pr_agent.algo.utils import encode_user_text_arg
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
 from pr_agent.mosaico.diff_provider import parse_unified_diff
@@ -32,13 +40,12 @@ _DEFAULT_VERB = "review"
 
 _DIFF_FETCH_TIMEOUT_S = 20
 _DIFF_FETCH_MAX_BYTES = 4_000_000  # ~4 MB; larger diffs exceed model context anyway
-_DIFF_FETCH_MAX_REDIRECTS = 5
+_DIFF_FETCH_MAX_REDIRECTS = MAX_SAFE_REDIRECTS
 
 # PR-URL detection: github/gitlab/bitbucket/azure-style hosts with a PR/MR path.
-_PR_URL_RE = re.compile(
-    r"https?://\S*?/(?:pull|pulls|merge_requests|pullrequest|pull-requests|_git/\S+/pullrequest)/\d+",
-    re.IGNORECASE,
-)
+_URL_TOKEN_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_PR_PATH_RE = re.compile(r"/(?:pull|pulls|merge_requests|pullrequest|pull-requests)/\d+", re.IGNORECASE)
+_VERB_TOKEN_RE = re.compile(rf"/?({'|'.join(_VALID_VERBS)})\b")
 
 # Diff detection: a ```diff fence or a raw unified-diff header.
 _DIFF_FENCE_RE = re.compile(r"```\s*diff", re.IGNORECASE)
@@ -105,36 +112,37 @@ def _split_turns(text: str) -> list["_Turn"]:
     return turns
 
 
-def _explicit_verb(text: str) -> Optional[str]:
-    """The requested verb, by POSITION IN THE TEXT and not by _VALID_VERBS order."""
-    low = (text or "").lower()
-    best = None
-    for verb in _VALID_VERBS:
-        for m in re.finditer(rf"(^|\s)/?{verb}\b", low):
-            at = m.end() - len(verb)
-            if _NEGATION_RE.search(low[:at]):
-                continue
-            if best is None or at < best[0]:
-                best = (at, verb)
-            break
-    return best[1] if best else None
+def _routing_prefix(text: str) -> str:
+    """Bound detection work without turning a cut token into a different PR/verb."""
+    limit = get_settings().get("MOSAICO.ROUTING_SCAN_MAX_CHARS", 65536)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("mosaico.routing_scan_max_chars must be a positive integer")
+    text = text or ""
+    end = min(len(text), limit)
+    if end < len(text) and not text[end].isspace():
+        while end and not text[end - 1].isspace():
+            end -= 1
+    return text[:end]
+
+
+def _explicit_verb(text: str) -> str | None:
+    """Return the first non-negated command, scanning each whitespace token once."""
+    low = _routing_prefix(text).lower()
+    prior_starts = deque(maxlen=4)
+    for token in re.finditer(r"\S+", low):
+        match = _VERB_TOKEN_RE.match(token.group())
+        if match:
+            at = token.start() + match.start(1)
+            start = prior_starts[0] if prior_starts else token.start()
+            if not _NEGATION_RE.search(low[start:at]):
+                return match.group(1)
+        prior_starts.append(token.start())
+    return None
 
 
 def _reads_as_question(text: str) -> bool:
     low = (text or "").lower()
     return "?" in low or bool(_QUESTION_OPENER_RE.match(low))
-
-
-def _detect_verb(text: str) -> str:
-    """Pick a verb from the text. Defaults to 'review'. 'ask' wins when the text reads
-    like a question and no other explicit verb is present."""
-    verb = _explicit_verb(text)
-    if verb:
-        return verb
-    # heuristic: a question mark or interrogative opener -> ask
-    if _reads_as_question(text):
-        return "ask"
-    return _DEFAULT_VERB
 
 
 def _resolve_verb(user_segments: list) -> str:
@@ -154,9 +162,11 @@ def _resolve_verb(user_segments: list) -> str:
 
 
 def _find_pr_url(text: str):
-    m = _PR_URL_RE.search(text or "")
-    if m:
-        return m.group(0)
+    for candidate in _URL_TOKEN_RE.finditer(_routing_prefix(text)):
+        url = candidate.group()
+        path = _PR_PATH_RE.search(url)
+        if path:
+            return url[:path.end()]
     return None
 
 
@@ -166,9 +176,48 @@ def _looks_like_diff(text: str) -> bool:
     return bool(_DIFF_FENCE_RE.search(text) or _DIFF_HEADER_RE.search(text) or _UNIFIED_HUNK_RE.search(text))
 
 
+def _diff_fence_opening(line: str) -> tuple[str, str] | None:
+    """Split a line ending in a ```diff fence into (text before the fence, the backticks)."""
+    head = line.rstrip()
+    if head[-4:].lower() != "diff":
+        return None
+    head = head[:-4].rstrip(" \t")
+    before = head.rstrip("`")
+    if len(head) - len(before) < 3:
+        return None
+    return before, head[len(before):]
+
+
+def _split_fenced_diffs(text: str) -> tuple[list[str], str]:
+    """Return the bodies of the ```diff blocks in text, and the text with those blocks replaced by a space.
+
+    A block closes only on a line of backticks at least as long as its opening fence. Diff lines start
+    with ' ', '+', '-' or '\\', so a ``` inside a changed or context line stays part of the diff.
+    An unclosed block is left in the text.
+    """
+    bodies, prose = [], []
+    body, fence, before_fence = None, "", ""
+    for line in text.splitlines(keepends=True):
+        if body is None:
+            opening = _diff_fence_opening(line)
+            if opening:
+                (before_fence, fence), body = opening, [line]
+            else:
+                prose.append(line)
+        elif (closing := line.rstrip()).startswith(fence) and not closing.strip("`"):
+            bodies.append("".join(body[1:]))
+            prose.extend((before_fence, " "))
+            body = None
+        else:
+            body.append(line)
+    if body is not None:
+        prose.extend(body)
+    return bodies, "".join(prose)
+
+
 def _extract_diff(text: str) -> str:
     """Return the unified-diff body, unwrapping a ```diff fence if present."""
-    fences = re.findall(r"```\s*diff\s*\n(.*?)```", text, re.IGNORECASE | re.DOTALL)
+    fences, _ = _split_fenced_diffs(text)
     if fences:
         return fences[-1]
     return text
@@ -180,8 +229,8 @@ def _diff_prose(text: str) -> str:
     default 'review' into 'ask'. A genuine question in the surrounding prose (e.g.
     'what changed here?') is preserved."""
     # Drop a fenced ```diff ... ``` block entirely.
-    without_fence = re.sub(r"```\s*diff\s*\n.*?```", " ", text, flags=re.IGNORECASE | re.DOTALL)
-    if without_fence != text:
+    fences, without_fence = _split_fenced_diffs(text)
+    if fences:
         return without_fence
     kept, in_diff = [], False
     for line in text.split("\n"):
@@ -211,51 +260,11 @@ def _error_fallback(verb: str) -> str:
 
 def _ask_needs_context_fallback() -> str:
     """Honest guidance for a context-free input (no PR URL, no diff). Every verb needs a
-    PR/diff to act on, so we return guidance rather than invoking a tool that would fail."""
+    PR/diff to act on, so we return guidance rather than invoking a command that would fail."""
     return "PR-Agent requires a PR URL or a supplied diff."
 
 
-def _ip_is_blocked(addr) -> bool:
-    """Reject non-public IP ranges (SSRF guard): private/loopback/link-local (incl. cloud
-    metadata 169.254.0.0/16), reserved, multicast, unspecified."""
-    return (addr.is_private or addr.is_loopback or addr.is_link_local
-            or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
-
-
-async def _host_resolves_public(host: str) -> bool:
-    """True only if `host` resolves and EVERY resolved IP is public. DNS runs in a thread
-    so it does not block the event loop. Any failure -> False (fail closed)."""
-    if not host:
-        return False
-    try:
-        infos = await asyncio.to_thread(socket.getaddrinfo, host, None)
-    except Exception:
-        return False
-    saw = False
-    for info in infos:
-        ip = info[4][0].split("%")[0]  # strip IPv6 zone id
-        try:
-            addr = ipaddress.ip_address(ip)
-        except ValueError:
-            return False
-        saw = True
-        if _ip_is_blocked(addr):
-            return False
-    return saw
-
-
-async def _url_is_safe(url: str) -> bool:
-    """SSRF gate for one URL: https scheme + a hostname that resolves only to public IPs."""
-    try:
-        u = urlparse(url)
-    except Exception:
-        return False
-    if u.scheme != "https" or not u.hostname:
-        return False
-    return await _host_resolves_public(u.hostname)
-
-
-async def _fetch_public_diff(pr_url: str) -> Optional[str]:
+async def _fetch_public_diff(pr_url: str) -> str | None:
     """Fetch the public unified diff for a GitHub/GitLab PR/MR URL by appending '.diff'.
     Returns the diff text, or None on any failure. No auth - public repos only. SSRF-guarded:
     https-only and the host (and every redirect hop) must resolve to public IPs; degrades to
@@ -264,36 +273,37 @@ async def _fetch_public_diff(pr_url: str) -> Optional[str]:
     headers = {"User-Agent": "pr-agent-mosaico"}
     try:
         timeout = aiohttp.ClientTimeout(total=_DIFF_FETCH_TIMEOUT_S)
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            url = diff_url
-            for _ in range(_DIFF_FETCH_MAX_REDIRECTS + 1):
-                if not await _url_is_safe(url):
-                    get_logger().info(f"MOSAICO: diff fetch blocked unsafe/non-public URL: {url}")
+        async with (
+            asyncio.timeout(_DIFF_FETCH_TIMEOUT_S),
+            aiohttp.ClientSession(timeout=timeout, headers=headers) as session,
+        ):
+            async def _consume(response, url):
+                if response.status != 200:
+                    get_logger().info(f"MOSAICO: diff fetch {url} -> HTTP {response.status}")
                     return None
-                async with session.get(url, allow_redirects=False) as resp:
-                    if resp.status in (301, 302, 303, 307, 308):
-                        loc = resp.headers.get("Location")
-                        if not loc:
-                            return None
-                        url = urljoin(url, loc)
-                        continue
-                    if resp.status != 200:
-                        get_logger().info(f"MOSAICO: diff fetch {url} -> HTTP {resp.status}")
+                # StreamReader.read(n) returns only buffered bytes; drain in chunks with a cap.
+                chunks = []
+                total = 0
+                async for chunk in response.content.iter_chunked(65536):
+                    total += len(chunk)
+                    if total > _DIFF_FETCH_MAX_BYTES:
+                        get_logger().info(f"MOSAICO: diff fetch {url} exceeds size cap; skipping.")
                         return None
-                    # StreamReader.read(n) returns only buffered bytes; drain in chunks with a cap.
-                    chunks = []
-                    total = 0
-                    async for chunk in resp.content.iter_chunked(65536):
-                        total += len(chunk)
-                        if total > _DIFF_FETCH_MAX_BYTES:
-                            get_logger().info(f"MOSAICO: diff fetch {url} exceeds size cap; skipping.")
-                            return None
-                        chunks.append(chunk)
-                    raw = b"".join(chunks)
-                    text = raw.decode("utf-8", errors="replace")
-                    return text if text.strip() else None
-            get_logger().info(f"MOSAICO: diff fetch exceeded redirect limit: {diff_url}")
-            return None
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                text = raw.decode("utf-8", errors="replace")
+                return text if text.strip() else None
+
+            result = await with_safe_redirects(
+                session,
+                diff_url,
+                _consume,
+                max_redirects=_DIFF_FETCH_MAX_REDIRECTS,
+                validator=_url_is_safe,
+            )
+            if result is None:
+                get_logger().info(f"MOSAICO: diff fetch produced no diff for {diff_url}")
+            return result
     except Exception as e:
         get_logger().info(f"MOSAICO: diff fetch failed for {diff_url}: {e}")
         return None
@@ -308,19 +318,21 @@ def _pr_fetch_failed_fallback(pr_url: str) -> str:
 
 async def _run_pr_agent(target: str, verb: str) -> "RouteResult":
     """Run a review/improve/describe verb via PRAgent.handle_request, defensively.
-    publish_output=false makes the tools render into get_settings().data instead of the real PR;
-    propagate_tool_errors makes them re-raise, so a failure cannot read back as an empty run."""
+    publish_output=false makes the commands render into get_settings().data instead of the real PR;
+    propagate_command_errors makes them re-raise, so a failure cannot read back as an empty run."""
     from pr_agent.agent.pr_agent import PRAgent
     settings = get_settings()
-    propagate_before = settings.get("CONFIG.PROPAGATE_TOOL_ERRORS", False)
+    propagate_before = settings.get("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
     try:
         ok = await PRAgent().handle_request(
             target,
             ["/" + verb, "--config.publish_output=false", "--config.publish_output_progress=false",
-             "--config.propagate_tool_errors=true"],
+             "--config.propagate_command_errors=true"],
         )
     finally:
-        settings.set("CONFIG.PROPAGATE_TOOL_ERRORS", propagate_before)
+        settings.set("CONFIG.PROPAGATE_COMMAND_ERRORS", propagate_before)
+    if ok is RequestOutcome.SKIPPED:
+        return RouteResult("Request ignored by policy.", ok=True)
     if ok is False:
         return RouteResult(_error_fallback(verb), ok=False)
     artifact = _capture_artifact()
@@ -328,38 +340,36 @@ async def _run_pr_agent(target: str, verb: str) -> "RouteResult":
 
 
 async def _run_ask(target: str, question: str) -> "RouteResult":
-    """Run the ask path directly via PRQuestions (it uses get_git_provider()(pr_url),
-    not the with-context variant). PRQuestions.run() is NOT wrapped by handle_request's
-    try/except, so wrap it here and treat an exception like a swallowed failure.
-
-    PRQuestions.parse_args() joins args as plain text (no --config.* parsing), so the
-    arg-injection trick used by _run_pr_agent cannot apply here. Instead, force
-    publish_output=False on the per-request settings copy (executor.py deepcopies
-    global_settings into starlette_context, so this write is request-scoped) before
-    constructing PRQuestions — run() reads config.publish_output with no
-    apply_repo_settings call after this point that could re-enable publishing."""
-    from pr_agent.tools.pr_questions import PRQuestions
-    get_settings().set("CONFIG.PUBLISH_OUTPUT", False)
-    get_settings().set("CONFIG.PUBLISH_OUTPUT_PROGRESS", False)
+    """Use the same policy boundary as other verbs; preserve literal question text."""
+    from pr_agent.agent.pr_agent import PRAgent
+    settings = get_settings()
+    settings.set("data.answer", "")
+    propagate_before = settings.get("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
     try:
-        q = PRQuestions(target, args=[question])
-        await q.run()
-    except Exception:
-        get_logger().exception("MOSAICO: ask path failed")
+        ok = await PRAgent().handle_request(
+            target, ["ask", encode_user_text_arg(question), "--config.publish_output=false",
+                     "--config.publish_output_progress=false", "--config.propagate_command_errors=true"],
+        )
+    finally:
+        settings.set("CONFIG.PROPAGATE_COMMAND_ERRORS", propagate_before)
+    if ok is RequestOutcome.SKIPPED:
+        return RouteResult("Request ignored by policy.", ok=True)
+    if ok is False:
         return RouteResult(_error_fallback("ask"), ok=False)
-    answer = (q.prediction or "").strip()
+    answer = (settings.get("data.answer", "") or "").strip()
     return RouteResult(answer, ok=True) if answer else RouteResult(_empty_fallback("ask"), ok=True)
 
 
 def _simple_languages(files) -> dict:
-    """Best-effort language map (extension -> count) for get_main_pr_language; tolerant
-    of empties (downstream handles an empty dict)."""
+    """Return configured language-name counts, tolerating an empty file list."""
+    language_map = get_settings().get("language_extension_map_org", {}) or {}
+    get_language = build_language_file_matcher(language_map)
     langs = {}
     for f in files:
         name = getattr(f, "filename", "") or ""
-        if "." in name:
-            ext = name.rsplit(".", 1)[1].lower()
-            langs[ext] = langs.get(ext, 0) + 1
+        language = get_language(name)
+        if language:
+            langs[language] = langs.get(language, 0) + 1
     return langs
 
 
@@ -378,6 +388,7 @@ async def _run_on_diff(diff_body: str, verb: str, text: str, title: str, empty_o
         "files": parsed,
         "languages": _simple_languages(parsed),
         "title": title,
+        "source_url": title if not empty_ok else None,
     })
     settings.set("CONFIG.GIT_PROVIDER", "mosaico_diff")
     if verb == "ask":
@@ -385,11 +396,16 @@ async def _run_on_diff(diff_body: str, verb: str, text: str, title: str, empty_o
     return await _run_pr_agent("mosaico://supplied-diff", verb)
 
 
-async def route_and_run_result(user_text: str) -> "RouteResult":
-    """Route inbound text to a pr-agent command and return a RouteResult. Never raises."""
+async def route_and_run_result(user_text: str, *, context_history: list[str] | None = None) -> "RouteResult":
+    """Route inbound text; keep A2A context_history as literal user messages. Never raises."""
     try:
         text = user_text or ""
-        turns = _split_turns(text)
+        # Keep A2A message boundaries explicit; only parse role labels for a
+        # standalone forwarded conversation blob.
+        if context_history is None:
+            turns = _split_turns(text)
+        else:
+            turns = [_Turn("user", turn) for turn in [*context_history, text]]
         user_segments = [t.content for t in reversed(turns) if t.is_user] or [text]
         context_segments = [t.content for t in reversed(turns)] or [text]
 
@@ -413,8 +429,3 @@ async def route_and_run_result(user_text: str) -> "RouteResult":
     except Exception:
         get_logger().exception("MOSAICO: route_and_run_result failed")
         return RouteResult(_error_fallback("request"), ok=False)
-
-
-async def route_and_run(user_text: str) -> str:
-    """Back-compat string wrapper around route_and_run_result (preserves existing callers/tests)."""
-    return (await route_and_run_result(user_text)).text

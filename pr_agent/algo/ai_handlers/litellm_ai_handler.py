@@ -4,18 +4,24 @@ import contextlib
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil  # noqa: F401  (module attribute asserted by tests)
 import stat
 import threading
+import uuid
+from functools import partial
+from urllib.parse import urlparse
 
+import aiohttp
 import httpx
 import litellm
 import openai
-import requests
 from litellm import acompletion
-from tenacity import retry, retry_if_exception, stop_after_attempt
+from litellm.exceptions import MidStreamFallbackError
+from starlette_context import context
+from tenacity import RetryCallState, retry, retry_if_exception, wait_random_exponential
 
 try:
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
@@ -40,13 +46,18 @@ except ImportError:
 
 from pr_agent.algo import (
     CLAUDE_EXTENDED_THINKING_MODELS,
+    GPT6_MODELS,
+    GPT6_MODELS_WITHOUT_NONE_EFFORT,
+    GPT6_OPENROUTER_ROUTING_SUFFIXES,
+    GPT6_PROVIDER_BRIDGE_MODELS,
+    GPT6_SOL_TIER_MODELS,
+    GPT6_XHIGH_EXTRA_BODY_MODELS,
     GROK_REASONING_EFFORT_LEVELS,
-    NO_SUPPORT_TEMPERATURE_MODELS,
     STREAMING_REQUIRED_MODELS,
     USER_MESSAGE_ONLY_MODELS,
     normalize_litellm_model,
 )
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, api_version_text
 from pr_agent.algo.ai_handlers.cloud_auth import (
     _BEDROCK_MANTLE_ORIGINAL_SIGNER,  # noqa: F401  (module attribute asserted by tests)
     _BEDROCK_MANTLE_ORIGINAL_TOKEN_RESOLVER,  # noqa: F401  (module attribute asserted by tests)
@@ -85,6 +96,7 @@ from pr_agent.algo.ai_handlers.cloud_auth import (
     _databricks_request_keyless,
     _exchange_azure_oidc_token,
     _get_bedrock_model_region,
+    _google_cloud_sdk,
     _guard_request_routing_globals,
     _has_live_provider_api_key_environment,
     _has_provider_api_key_global,
@@ -125,6 +137,8 @@ from pr_agent.algo.ai_handlers.cloud_auth import (
     _vertex_request_default_adc,
 )
 from pr_agent.algo.ai_handlers.litellm_helpers import (
+    EmptyTruncatedResponseError,
+    _close_stream,
     _get_azure_ad_credential,
     _get_azure_ad_token,
     _handle_streaming_response,
@@ -132,21 +146,66 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     _response_field,
     get_repetition_penalty,
 )
+from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
+from pr_agent.algo.instruction_context import append_protected_system_instructions
+from pr_agent.algo.prompt_fragments import render_skills_prefix
 from pr_agent.algo.run_details import _as_decimal_cost, record_ai_call
 from pr_agent.algo.run_output import get_version
+from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
+from pr_agent.algo.skills_loader import get_skills_context
+from pr_agent.algo.token_budget import _gpt6_budget_model
+from pr_agent.algo.url_safety import with_safe_redirects
 from pr_agent.algo.utils import ReasoningEffort
-from pr_agent.config_loader import get_settings, get_verbosity_level
+from pr_agent.config_loader import get_settings, get_verbosity_level, global_settings
 from pr_agent.log import get_logger
 
+
+def _message_logging_disabled(settings) -> bool:
+    """Do not let repository settings weaken a deployment-level logging opt-out."""
+    key = "LITELLM.TURN_OFF_MESSAGE_LOGGING"
+    return (
+        _as_bool_setting(global_settings.get(key, False), setting_name=key)
+        or (context.exists() and context.get("_pr_agent_host_message_logging_disabled", False))
+        or _as_bool_setting(settings.get(key, False), setting_name=key)
+    )
+
+
 MODEL_RETRIES = 2
+DEFAULT_NUM_RETRIES = 4
+# Longest Retry-After honored; a longer one waits with jitter instead.
+MAX_RETRY_AFTER_SECONDS = 30
+# Lowest config.max_output_tokens honored; Bedrock Claude with thinking needs this much to answer.
+MIN_MAX_OUTPUT_TOKENS = 4096
+# Session id for requests without PR context; random so no repository data is sent.
+_PROCESS_SESSION_ID = f"pr-agent-{uuid.uuid4().hex}"
 _IMAGE_HEAD_TIMEOUT_SECONDS = 5
+_IMAGE_NOT_ALIVE_MESSAGE = (
+    "The image link is not [alive](img_path).\n"
+    "Please repost the original image as a comment, and send the question again with 'quote reply' "
+    "(see [instructions](https://docs.pr-agent.ai/commands/ask/#ask-on-images))."
+)
 OPENAI_DEFAULT_API_BASE = "https://api.openai.com/v1"
+
+# Token-count allowances used when estimating the cached prompt prefix for the
+# cache_control_injection_points pre-call warning. Mirrors pr_help_message.py.
+_CACHE_MESSAGE_FRAMING_ALLOWANCE = 16
+_CACHE_REPLY_FRAMING_ALLOWANCE = 16
+# Providers that serve Anthropic Claude models and honor cache_control injection.
+_ANTHROPIC_CACHE_REQUEST_PROVIDERS = ("anthropic", "bedrock", "bedrock_mantle", "vertex_ai")
+# One-time warnings telling the operator when an enabled prompt-cache config cannot take
+# effect, keyed by (model, reason) so the same warning is logged once per process. See
+# _warn_prompt_cache_conditions.
+_ANTHROPIC_CACHE_WARNING_LOG: set[tuple[str, str]] = set()
+
+_OPENROUTER_APP_URL = "https://github.com/the-pr-agent/pr-agent"
+_OPENROUTER_APP_TITLE = "PR-Agent"
 
 PROVIDER_SETTING_PATHS = {
     "anthropic": {"api_key": "ANTHROPIC.KEY"},
     "codestral": {"api_key": "CODESTRAL.KEY"},
     "cohere": {"api_key": "COHERE.KEY"},
     "cohere_chat": {"api_key": "COHERE.KEY"},
+    "compactifai": {"api_key": "COMPACTIFAI.KEY"},
     "dashscope": {"api_key": "DASHSCOPE.KEY"},
     "databricks": {"api_key": "DATABRICKS.API_KEY", "api_base": "DATABRICKS.API_BASE"},
     "deepinfra": {"api_key": "DEEPINFRA.KEY"},
@@ -157,6 +216,7 @@ PROVIDER_SETTING_PATHS = {
     "mistral": {"api_key": "MISTRAL.KEY"},
     "moonshot": {"api_key": "MOONSHOT.KEY", "api_base": "MOONSHOT.API_BASE"},
     "ollama": {"api_key": "OLLAMA.API_KEY", "api_base": "OLLAMA.API_BASE"},
+    "opencode_go": {"api_key": "OPENCODE_GO.KEY"},
     "openrouter": {"api_key": "OPENROUTER.KEY", "api_base": "OPENROUTER.API_BASE"},
     "replicate": {"api_key": "REPLICATE.KEY"},
     "sambanova": {"api_key": "SAMBANOVA.KEY"},
@@ -170,14 +230,29 @@ PROVIDER_SETTING_PATHS = {
 AZURE_AD_TOKEN_ENV_VARS = ("AZURE_AD_TOKEN", "AZURE_OPENAI_AD_TOKEN")
 AZURE_OIDC_AUTH_ENV_VARS = ("AZURE_CLIENT_SECRET", "AZURE_USERNAME", "AZURE_PASSWORD")
 
+AWS_PROVIDER_CALL_FALLBACK_MESSAGE = (
+    "AWS provider call failed with ambient credentials; retrying with static credentials"
+)
+
+def _first_environment_value(environment_variables):
+    """Return the first non-empty value among the environment variables, if any."""
+    for environment_variable in environment_variables:
+        value = os.environ.get(environment_variable)
+        if value:
+            return value
+    return None
+
+
+def _strip_openai_azure_prefixes(model: str) -> str:
+    """Strip stacked OpenAI/Azure routing prefixes, which Azure mode can prepend to a configured one."""
+    while model.startswith(("openai/", "azure/")):
+        model = model.removeprefix("openai/").removeprefix("azure/")
+    return model
+
 
 def _as_bool(value, default: bool) -> bool:
-    """Parse a config value that may arrive as a bool (toml) or a string (env override)."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "1", "yes", "on")
-    return default
+    """Preserve the old invalid-string fallback while accepting integer flags."""
+    return _as_bool_setting(value, default=False if isinstance(value, str) else default)
 
 
 def _as_list(value) -> list:
@@ -213,8 +288,14 @@ def _coerce_string_list_config(value):
     return None
 
 
+MAX_CONFIG_NUM_RETRIES = 10
+
+
 def _configured_client_retries():
-    """config.num_retries as a non-negative int, or None (unset/invalid = client defaults).
+    """config.num_retries as a non-negative int (unset/invalid = DEFAULT_NUM_RETRIES).
+
+    It is the number of same-model retries of a rejected request (see _is_rejected_request); the
+    completion client's own retries are always off, so this handler's retry is the only layer.
 
     Invalid values are logged and ignored rather than raised: this is read on the request
     path, and a config typo should not fail the run nor be wrapped and retried as an API
@@ -222,15 +303,20 @@ def _configured_client_retries():
     """
     value = get_settings().config.get("num_retries", None)
     if value is None:
-        return None
+        return DEFAULT_NUM_RETRIES
     try:
         parsed = int(str(value).strip())
     except ValueError:
         get_logger().warning(f"Ignoring invalid config.num_retries: {value!r}")
-        return None
+        return DEFAULT_NUM_RETRIES
     if parsed < 0:
         get_logger().warning(f"Ignoring negative config.num_retries: {parsed}")
-        return None
+        return DEFAULT_NUM_RETRIES
+    if parsed > MAX_CONFIG_NUM_RETRIES:
+        get_logger().warning(
+            f"Clamping config.num_retries from {parsed} to {MAX_CONFIG_NUM_RETRIES}"
+        )
+        return MAX_CONFIG_NUM_RETRIES
     return parsed
 
 
@@ -239,12 +325,88 @@ def _should_retry_same_model(exc: BaseException) -> bool:
 
     With config.retry_same_model_on_timeout set to false, a timed-out call is handed to the
     fallback-models loop instead of being replayed on the model that just missed the deadline.
+    Request validation errors also surface immediately rather than replaying the same request.
+    An empty, length-truncated response is deterministic for the same request and cap, so it is
+    not replayed unless config.retry_same_model_on_length enables it.
     """
-    if isinstance(exc, openai.RateLimitError):
+    if isinstance(exc, (
+        openai.BadRequestError,
+        openai.UnprocessableEntityError,
+        openai.AuthenticationError,
+        openai.PermissionDeniedError,
+    )):
         return False
     if isinstance(exc, openai.APITimeoutError):
         return _as_bool(get_settings().config.get("retry_same_model_on_timeout", True), default=True)
+    if isinstance(exc, EmptyTruncatedResponseError):
+        return _as_bool(get_settings().config.get("retry_same_model_on_length", False), default=False)
     return isinstance(exc, openai.APIError)
+
+
+def _is_rejected_request(exc: BaseException) -> bool:
+    """A 429, a 5xx answer or a connection error, worth replaying after a wait. A 200 that failed to
+    parse also reaches here as a 5xx or APIConnectionError, but with no answer and no transport error."""
+    if not isinstance(exc, openai.APIError):
+        return False
+    if isinstance(exc, (openai.APITimeoutError, MidStreamFallbackError)):
+        return False
+    if isinstance(exc, openai.RateLimitError):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    answered = getattr(exc, "litellm_response_headers", None) is not None
+    if isinstance(status_code, int) and status_code >= 500 and answered:
+        return True
+    cause = exc.__cause__ or exc.__context__
+    while cause is not None:
+        if isinstance(cause, httpx.TransportError) and not isinstance(cause, httpx.TimeoutException):
+            return True
+        cause = cause.__cause__ or cause.__context__
+    return False
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """A finite, positive Retry-After of at most MAX_RETRY_AFTER_SECONDS, in seconds, or None."""
+    headers = getattr(exc, "litellm_response_headers", None)
+    if not headers:
+        return None
+    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > MAX_RETRY_AFTER_SECONDS:
+        return None
+    return seconds
+
+
+def _stop_same_model_retries(retry_state: RetryCallState) -> bool:
+    """Stop after config.num_retries retries of a rejected request, or MODEL_RETRIES attempts otherwise."""
+    if _is_rejected_request(retry_state.outcome.exception()):
+        return retry_state.attempt_number > _configured_client_retries()
+    return retry_state.attempt_number >= MODEL_RETRIES
+
+
+def _same_model_retry_wait(retry_state: RetryCallState) -> float:
+    """Wait the provider's Retry-After, or exponential backoff with jitter, before replaying a rejected
+    request. Timeouts and empty responses are replayed at once, as before."""
+    exc = retry_state.outcome.exception()
+    if not _is_rejected_request(exc):
+        return 0
+    retry_after = _retry_after_seconds(exc)
+    if retry_after is not None:
+        return retry_after
+    return wait_random_exponential(multiplier=1, max=20)(retry_state)
+
+
+def _log_anthropic_cache_warning(model: str, reason: str) -> None:
+    """Log one warning per process for a prompt-cache config that cannot take effect."""
+    key = (model, reason)
+    if key in _ANTHROPIC_CACHE_WARNING_LOG:
+        return
+    _ANTHROPIC_CACHE_WARNING_LOG.add(key)
+    get_logger().warning(
+        f"cache_control_injection_points may not take effect for {model}: {reason}"
+    )
 
 
 class LiteLLMAIHandler(BaseAiHandler):
@@ -340,9 +502,10 @@ class LiteLLMAIHandler(BaseAiHandler):
             identity = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode("utf-8")).hexdigest()
             snapshot["cache_key"] = json.dumps({"_pr_agent_default_adc": identity})
             self._vertex_gac_adc = snapshot
+        cloud_sdk = None
         if self._vertex_credentials is None and self._vertex_credentials_error is None:
-            from google.auth import _cloud_sdk
-
+            cloud_sdk = _google_cloud_sdk()
+        if cloud_sdk is not None:
             snapshot = {
                 "info": None, "error": None, "sdk_project": None, "sdk_project_error": None,
                 "explicit_path": None,
@@ -351,7 +514,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                 "aws_environment": dict(self._vertex_aws_environment),
             }
             try:
-                path = _cloud_sdk.get_application_default_credentials_path()
+                path = cloud_sdk.get_application_default_credentials_path()
                 if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") == path:
                     snapshot["explicit_path"] = path
                 try:
@@ -387,6 +550,9 @@ class LiteLLMAIHandler(BaseAiHandler):
                     ).hexdigest()
                     self._vertex_credentials = json.dumps(vertex_info)
         self._provider_request_params = self._snapshot_provider_request_params(settings)
+        self._model_context_cache = {}
+        self._model_context_failures = {}
+        self._model_context_lock = asyncio.Lock()
         self._snowflake_account_id = os.environ.get("SNOWFLAKE_ACCOUNT_ID", "")
         self._provider_environment_api_keys = self._snapshot_provider_environment_api_keys()
         self._volcengine_ark_api_key = os.environ.get("ARK_API_KEY")
@@ -428,28 +594,38 @@ class LiteLLMAIHandler(BaseAiHandler):
             )
         }
         self._bedrock_model_id = settings.get("litellm.model_id", None)
+        self._configured_model = getattr(settings.config, "model", None)
+        self._bedrock_model_ids = dict(settings.get("litellm.model_ids", None) or {})
         self._custom_llm_provider = str(
             getattr(settings.litellm, "custom_llm_provider", "") or ""
         ).strip().lower()
         self._anthropic_auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
         self._request_provider_cache = {}
+        self._drop_params = settings.get("LITELLM.DROP_PARAMS", None)
 
-        if settings.get("LITELLM.DISABLE_AIOHTTP", False):
+        if global_settings.get("LITELLM.DISABLE_AIOHTTP", False):
             litellm.disable_aiohttp_transport = True
+        # LiteLLM prints a "Give Feedback / Get Help" banner to stdout for every mapped provider error.
+        if _as_bool_setting(
+            global_settings.get("LITELLM.SUPPRESS_DEBUG_INFO", True),
+            default=True, setting_name="LITELLM.SUPPRESS_DEBUG_INFO",
+        ):
+            litellm.suppress_debug_info = True
         self._initialize_aws_request_credentials(settings)
-        if settings.get("LITELLM.DROP_PARAMS", None):
-            litellm.drop_params = settings.litellm.drop_params
-        if settings.get("LITELLM.SUCCESS_CALLBACK", None):
-            litellm.success_callback = settings.litellm.success_callback
-        if settings.get("LITELLM.FAILURE_CALLBACK", None):
-            litellm.failure_callback = settings.litellm.failure_callback
-        if settings.get("LITELLM.SERVICE_CALLBACK", None):
-            litellm.service_callback = settings.litellm.service_callback
+        # LiteLLM callbacks are process globals, so only deployment settings may set them.
+        if global_settings.get("LITELLM.SUCCESS_CALLBACK", None):
+            litellm.success_callback = normalize_setting_list(global_settings.litellm.success_callback)
+        if global_settings.get("LITELLM.FAILURE_CALLBACK", None):
+            litellm.failure_callback = normalize_setting_list(global_settings.litellm.failure_callback)
+        if global_settings.get("LITELLM.SERVICE_CALLBACK", None):
+            litellm.service_callback = normalize_setting_list(global_settings.litellm.service_callback)
         # litellm callbacks attach full prompt and response content unless message logging is disabled.
-        if settings.get("LITELLM.TURN_OFF_MESSAGE_LOGGING", False):
+        if _message_logging_disabled(settings):
             litellm.turn_off_message_logging = True
         # Keep LiteLLM request spans separate from pr-agent command spans when both OTEL layers are enabled.
-        if self._litellm_otel_callback_enabled() and settings.get("OTEL.IS_ENABLED", False):
+        if self._litellm_otel_callback_enabled() and _as_bool_setting(
+            settings.get("OTEL.IS_ENABLED", False), setting_name="OTEL.IS_ENABLED"
+        ):
             os.environ.setdefault("USE_OTEL_LITELLM_REQUEST_SPAN", "true")
         repetition_penalty = get_repetition_penalty()
         if repetition_penalty is not None:
@@ -458,8 +634,36 @@ class LiteLLMAIHandler(BaseAiHandler):
         # Models that only use user message
         self.user_message_only_models = USER_MESSAGE_ONLY_MODELS
 
-        # Model that doesn't support temperature argument
-        self.no_support_temperature_models = NO_SUPPORT_TEMPERATURE_MODELS
+        # Models that must never receive the temperature argument. Support is
+        # otherwise derived from litellm's parameter metadata (see
+        # _litellm_supports_temperature); this list overrides it for endpoints
+        # whose providers reject temperature despite the metadata, and for the
+        # deprecated-but-accepted case where the parameter still reaches a model.
+        # Matched exactly or through any provider prefix, mirroring
+        # additional_reasoning_effort_models.
+        no_temperature_models = _coerce_string_list_config(
+            get_settings().config.get("no_temperature_models", [])
+        )
+        if no_temperature_models is None:
+            get_logger().warning(
+                "Invalid no_temperature_models in config; expected a list of model names. "
+                "Ignoring it."
+            )
+            no_temperature_models = []
+        elif no_temperature_models and not all(
+            isinstance(model, str) and model.strip() for model in no_temperature_models
+        ):
+            get_logger().warning(
+                "Invalid no_temperature_models in config; "
+                "expected a list of model name strings. "
+                "Ignoring it."
+            )
+            no_temperature_models = []
+        # Store stripped names so exact-match checks against the model succeed even when the
+        # config entries contain surrounding whitespace (validation above already used strip()).
+        self.no_temperature_models = [
+            model.strip() for model in no_temperature_models
+        ]
 
         # Config-listed models opt endpoints litellm does not know into receiving
         # reasoning_effort. Reasoning support otherwise comes from litellm's own
@@ -499,13 +703,10 @@ class LiteLLMAIHandler(BaseAiHandler):
         )
         bedrock_overrides = [
             model
-            for model in self.claude_adaptive_thinking_models_override
+            for model in self._validated_model_name_list("claude_adaptive_thinking_models_override", global_settings)
             if model.startswith("bedrock/") or re.match(r"^arn:[^:]+:bedrock:", model)
         ]
-        if (
-            bedrock_overrides
-            and self._claude_thinking_controls["enable_claude_adaptive_thinking"]
-        ):
+        if bedrock_overrides and global_settings.config.get("enable_claude_adaptive_thinking", False):
             litellm.register_model({
                 model: {
                     "litellm_provider": "bedrock",
@@ -560,11 +761,9 @@ class LiteLLMAIHandler(BaseAiHandler):
         for provider, environment_variables in PROVIDER_API_BASE_ENV_VARS.items():
             if provider_params.get(provider, {}).get("api_base"):
                 continue
-            for environment_variable in environment_variables:
-                api_base = os.environ.get(environment_variable)
-                if api_base:
-                    provider_params.setdefault(provider, {})["api_base"] = api_base
-                    break
+            api_base = _first_environment_value(environment_variables)
+            if api_base:
+                provider_params.setdefault(provider, {})["api_base"] = api_base
 
         if "api_base" not in provider_params.get("cloudflare", {}):
             cloudflare_account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
@@ -577,11 +776,9 @@ class LiteLLMAIHandler(BaseAiHandler):
             for parameter, environment_variables in PROVIDER_ROUTING_ENV_VARS[provider].items():
                 if provider_params.get(provider, {}).get(parameter):
                     continue
-                for environment_variable in environment_variables:
-                    value = os.environ.get(environment_variable)
-                    if value:
-                        provider_params.setdefault(provider, {})[parameter] = value
-                        break
+                value = _first_environment_value(environment_variables)
+                if value:
+                    provider_params.setdefault(provider, {})[parameter] = value
 
         aws_region = self._resolve_aws_region(settings)
         if aws_region:
@@ -629,7 +826,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                     or os.environ.get("OPENAI_BASE_URL")
                     or os.environ.get("OPENAI_API_BASE")
                 ),
-                "api_version": settings.get("OPENAI.API_VERSION", None),
+                "api_version": api_version_text(settings.get("OPENAI.API_VERSION", None)),
                 "organization": settings.get("OPENAI.ORG", None) or os.environ.get("OPENAI_ORGANIZATION"),
             }.items()
             if value
@@ -648,7 +845,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                 ] = bedrock_runtime_endpoint
 
         configured_api_base = settings.get("OPENAI.API_BASE", None)
-        configured_api_version = settings.get("OPENAI.API_VERSION", None)
+        configured_api_version = api_version_text(settings.get("OPENAI.API_VERSION", None))
         azure_api_base = os.environ.get("AZURE_API_BASE")
         azure_api_version = os.environ.get("AZURE_API_VERSION")
         azure_ad_api_base = settings.get("AZURE_AD.API_BASE", None) if self._azure_ad else None
@@ -747,13 +944,11 @@ class LiteLLMAIHandler(BaseAiHandler):
         credentials_path = vertex_credentials or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
         if not credentials_path:
             return None, None
-        if not vertex_credentials:
-            from google.auth import _cloud_sdk
-
-            # Match Google Auth's exact-path exception so the captured SDK
-            # resource project remains distinct from the billing quota project.
-            if credentials_path == _cloud_sdk.get_application_default_credentials_path():
-                return None, None
+        cloud_sdk = None if vertex_credentials else _google_cloud_sdk()
+        # Match Google Auth's exact-path exception so the captured SDK
+        # resource project remains distinct from the billing quota project.
+        if cloud_sdk is not None and credentials_path == cloud_sdk.get_application_default_credentials_path():
+            return None, None
         try:
             with open(credentials_path, encoding="utf-8") as credentials_file:
                 return credentials_file.read(), None
@@ -765,11 +960,9 @@ class LiteLLMAIHandler(BaseAiHandler):
         """Capture native provider API keys without mixing them with configured credentials."""
         provider_api_keys = {}
         for provider, environment_variables in PROVIDER_API_KEY_ENV_VARS.items():
-            for environment_variable in environment_variables:
-                api_key = os.environ.get(environment_variable)
-                if api_key:
-                    provider_api_keys[provider] = api_key
-                    break
+            api_key = _first_environment_value(environment_variables)
+            if api_key:
+                provider_api_keys[provider] = api_key
         for provider in JSONProviderRegistry.list_providers():
             provider_config = JSONProviderRegistry.get(provider)
             if provider_config is None or provider in provider_api_keys:
@@ -881,8 +1074,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         if self._aws_environment_credentials_incomplete:
             if not self._aws_static_creds:
                 raise ValueError("AWS environment credentials are incomplete")
-            self._aws_active_creds = dict(self._aws_static_creds)
-            self._aws_imds_fell_back = True
+            self._activate_static_aws_fallback()
             get_logger().warning(
                 "AWS_USE_IMDS: ambient credentials are incomplete; using static credentials"
             )
@@ -906,8 +1098,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             if not self._aws_environment_creds and self._aws_profile_uses_credential_process(session):
                 if not self._aws_static_creds:
                     raise ValueError("AWS credential_process is incompatible with request isolation")
-                self._aws_active_creds = dict(self._aws_static_creds)
-                self._aws_imds_fell_back = True
+                self._activate_static_aws_fallback()
                 get_logger().warning(
                     "AWS_USE_IMDS: credential_process is incompatible with request isolation; "
                     "using static credentials"
@@ -940,8 +1131,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         if not region:
             get_logger().warning("AWS_USE_IMDS: could not determine AWS region; set AWS_REGION_NAME explicitly")
         if not self._aws_imds_mode and self._aws_static_creds:
-            self._aws_active_creds = dict(self._aws_static_creds)
-            self._aws_imds_fell_back = True
+            self._activate_static_aws_fallback()
             get_logger().info("AWS_USE_IMDS: IMDS resolution failed; using static credentials")
         return self._aws_imds_mode
 
@@ -1043,10 +1233,13 @@ class LiteLLMAIHandler(BaseAiHandler):
         return True
 
     def _activate_static_aws_fallback(self):
-        """Select static request credentials for an AWS provider fallback after IMDS failure."""
+        """Select static request credentials instead of the ambient AWS chain.
+
+        Each caller reports its own reason at its own level: the reasons differ per call
+        site, and reporting from here would name this helper as the record source.
+        """
         self._aws_active_creds = dict(self._aws_static_creds)
         self._aws_imds_fell_back = True
-        get_logger().warning("AWS provider call failed with ambient credentials; retrying with static credentials")
 
     def _validate_aws_credential_chain_environment(self) -> None:
         """Reject credential-chain selectors changed after this handler was initialized."""
@@ -1129,18 +1322,26 @@ class LiteLLMAIHandler(BaseAiHandler):
         return fingerprints
 
     @contextlib.asynccontextmanager
-    async def _snapshot_aws_request_credentials(self, enabled):
+    async def _snapshot_aws_request_credentials(self, enabled, stream_cleanup=None):
         """Refresh off-loop and serialize this handler's AWS call and static fallback."""
-        if not enabled:
-            yield dict(self._aws_active_creds), False
-            return
-        async with self._aws_bedrock_lock:
-            if not self._aws_imds_fell_back:
-                self._validate_aws_credential_chain_environment()
-                if self._aws_imds_mode and not await self._refresh_aws_imds_credentials() and self._aws_static_creds:
-                    self._activate_static_aws_fallback()
-            can_fallback = self._aws_imds_mode and not self._aws_imds_fell_back and bool(self._aws_static_creds)
-            yield dict(self._aws_active_creds), can_fallback
+        try:
+            if not enabled:
+                yield dict(self._aws_active_creds), False
+                return
+            async with self._aws_bedrock_lock:
+                if not self._aws_imds_fell_back:
+                    self._validate_aws_credential_chain_environment()
+                    if (self._aws_imds_mode and not await self._refresh_aws_imds_credentials()
+                            and self._aws_static_creds):
+                        self._activate_static_aws_fallback()
+                        get_logger().warning(AWS_PROVIDER_CALL_FALLBACK_MESSAGE)
+                can_fallback = self._aws_imds_mode and not self._aws_imds_fell_back and bool(self._aws_static_creds)
+                yield dict(self._aws_active_creds), can_fallback
+        finally:
+            if stream_cleanup is not None:
+                # Close any queued stream after releasing the AWS lock; each snapshot dispatches at most one.
+                for response in stream_cleanup:
+                    await _close_stream(response)
 
     def _should_use_aws_imds(self, provider: str | None) -> bool:
         """Return whether this request needs SigV4 credentials from the ambient AWS chain."""
@@ -1197,6 +1398,21 @@ class LiteLLMAIHandler(BaseAiHandler):
         transport_provider_cache[model] = transport_provider
         return resolved_provider
 
+    def _resolve_configured_request_provider(self, model: str | None, custom_llm_provider: str) -> str | None:
+        """Resolve the request provider, preferring an explicit custom provider over model inference."""
+        if custom_llm_provider:
+            return PROVIDER_SETTING_ALIASES.get(custom_llm_provider, custom_llm_provider)
+        return self._resolve_request_provider(model)
+
+    @staticmethod
+    def _request_deployment_id(
+        routed_model: str, request_provider: str | None, configured_deployment_id: str | None,
+    ) -> str | None:
+        """Return the Azure deployment ID only for Azure chat requests."""
+        if request_provider == "azure" and not routed_model.startswith("azure_text/"):
+            return configured_deployment_id
+        return None
+
     def _resolve_request_transport_provider(self, model: str) -> str | None:
         """Resolve the unaliased provider LiteLLM uses to select a transport."""
         self._resolve_request_provider(model)
@@ -1238,26 +1454,99 @@ class LiteLLMAIHandler(BaseAiHandler):
         return model if model.startswith("openrouter/") else f"openrouter/{model}"
 
     @staticmethod
-    def _is_gpt6_astra_model(model: str) -> bool:
-        """Recognize native Astra models without changing gateway model IDs."""
-        while model.startswith(("openai/", "azure/")):
-            model = model.removeprefix("openai/").removeprefix("azure/")
-        return model.removesuffix("_thinking") == "gpt-6-astra"
+    def _gpt6_model_name(model: str) -> str | None:
+        """Return the supported native GPT-6 model name without changing gateway model IDs."""
+        if model.startswith(("azure_ai/", "aiohttp_openai/")):
+            provider_model = model.split("/", 1)[1].removesuffix("_thinking")
+            return provider_model if provider_model in GPT6_PROVIDER_BRIDGE_MODELS else None
+        model = _strip_openai_azure_prefixes(model).removesuffix("_thinking")
+        return model if model in GPT6_MODELS else None
+
+    @classmethod
+    def _output_token_limit_param(cls, model: str, provider: str | None = None) -> str:
+        """Return the completion-limit parameter used by the normalized request model."""
+        if provider in ("azure_text", "text-completion-openai"):
+            return "max_tokens"
+        if (
+            provider not in (None, "openai", "azure", "azure_ai", "openrouter")
+            and cls._gpt6_model_name(model) in GPT6_PROVIDER_BRIDGE_MODELS
+        ):
+            return "max_tokens"
+        if model.startswith("openrouter/"):
+            return (
+                "max_completion_tokens"
+                if cls._gpt6_model_name(model.removeprefix("openrouter/")) == "gpt-6-astra"
+                else "max_tokens"
+            )
+        return "max_completion_tokens" if cls._gpt6_model_name(model) else "max_tokens"
 
     @staticmethod
     def _is_gpt5_model(model: str) -> bool:
         """Return whether a routed model belongs to the GPT-5 family."""
-        model_base = model.removeprefix("openrouter/")
-        while model_base.startswith(("openai/", "azure/")):
-            model_base = model_base.removeprefix("openai/").removeprefix("azure/")
+        model_base = _strip_openai_azure_prefixes(model.removeprefix("openrouter/"))
         return model_base.startswith("gpt-5")
 
+    def _captured_terra_api_base(self, model: str, custom_llm_provider: str) -> str | None:
+        """Use the endpoint selected at initialization, including OpenAI's native default."""
+        provider = self._resolve_configured_request_provider(model, custom_llm_provider)
+        params = getattr(self, "_provider_request_params", {})
+        provider_params = params.get(provider or "openai", {})
+        base = provider_params.get("api_base")
+        if (
+            provider == "openrouter"
+            and not provider_params
+            and not self._provider_environment_api_keys.get("openrouter")
+        ):
+            openai_params = {} if self._openai_api_base_is_azure else params.get("openai", {})
+            if openai_params.get("api_base") and (
+                openai_params.get("api_key") or self._provider_environment_api_keys.get("openai")
+            ):
+                base = openai_params["api_base"]
+        return base or (OPENAI_DEFAULT_API_BASE if provider == "openai" else None)
+
+    def _is_custom_terra_gateway(self, model: str, custom_llm_provider: str) -> bool:
+        if custom_llm_provider not in ("", "openai", "aiohttp_openai", "azure", "azure_ai", "openrouter"):
+            return False
+        candidate = model.rsplit(":", 1)[0] if model.endswith(GPT6_OPENROUTER_ROUTING_SUFFIXES) else model
+        if self._gpt6_model_name(candidate.removeprefix("openrouter/")) != "gpt-6.1-terra":
+            return False
+        model_base, native = _gpt6_budget_model(
+            model, get_settings(), custom_llm_provider,
+            route_api_base=self._captured_terra_api_base(model, custom_llm_provider),
+        )
+        return model_base == "gpt-6.1-terra" and not native
+
     def _normalize_gpt5_model_for_request(self, model: str, user_model: str, custom_llm_provider: str) -> str:
-        """Normalize GPT-5/Astra suffixes and prefixes before request parameters are selected."""
-        model_base = model
-        while model_base.startswith(("openai/", "azure/")):
-            model_base = model_base.removeprefix("openai/").removeprefix("azure/")
-        if not model_base.startswith("gpt-5") and model_base.removesuffix("_thinking") != "gpt-6-astra":
+        """Normalize GPT-5/GPT-6 suffixes and prefixes before request parameters are selected."""
+        if model.startswith("openrouter/") or custom_llm_provider == "openrouter":
+            routed_model = model.removeprefix("openrouter/")
+            if routed_model.endswith(GPT6_OPENROUTER_ROUTING_SUFFIXES):
+                routed_model = routed_model.rsplit(":", 1)[0]
+            gpt6_model = self._gpt6_model_name(routed_model)
+            if gpt6_model:
+                if custom_llm_provider not in ("", "openrouter") and gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS:
+                    return model
+                if self._is_custom_terra_gateway(model, custom_llm_provider):
+                    return model
+                return model.replace("_thinking", "", 1)
+            if model.startswith("openrouter/"):
+                return model
+        if self._is_custom_terra_gateway(model, custom_llm_provider):
+            return model
+        if custom_llm_provider and (
+            custom_llm_provider in ("azure_text", "text-completion-openai")
+            or self._resolve_configured_request_provider(model, custom_llm_provider) not in (
+                "openai", "azure", "azure_ai"
+            )
+        ) and self._gpt6_model_name(model) in GPT6_PROVIDER_BRIDGE_MODELS:
+            return model
+        if (
+            model.startswith(("azure_ai/", "aiohttp_openai/"))
+            and self._gpt6_model_name(model) in GPT6_PROVIDER_BRIDGE_MODELS
+        ):
+            return model.replace("_thinking", "")
+        model_base = _strip_openai_azure_prefixes(model)
+        if not model_base.startswith("gpt-5") and model_base.removesuffix("_thinking") not in GPT6_MODELS:
             return model
         if custom_llm_provider:
             return model.replace("_thinking", "")
@@ -1276,6 +1565,19 @@ class LiteLLMAIHandler(BaseAiHandler):
             snapshot = self._raw_guard_auth_snapshot
             return not (snapshot["azure_key"] or snapshot["azure_ad_token"])
         return True
+
+    def _bedrock_model_id_for(self, model):
+        """Return litellm.model_id only for the model it was configured for (config.model).
+
+        Fallback models must not be sent to the primary model's inference profile.
+        """
+        model_ids = getattr(self, "_bedrock_model_ids", None) or {}
+        if isinstance(model, str) and model_ids.get(model):
+            return model_ids[model]
+        model_id = getattr(self, "_bedrock_model_id", None)
+        if model_id and model == getattr(self, "_configured_model", None):
+            return model_id
+        return None
 
     def _get_provider_request_params(
         self,
@@ -1454,8 +1756,8 @@ class LiteLLMAIHandler(BaseAiHandler):
         if provider == "bedrock" and "api_key" not in params and _has_live_provider_api_key_environment(provider):
             raise ValueError("Refusing process-wide Bedrock bearer token fallback")
         if provider in ("sagemaker_chat", "sagemaker_nova") and os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
-            # LiteLLM 1.101.0's SageMaker signer ignores its api_key argument and
-            # otherwise reads this Bedrock-only token directly from the environment.
+            # LiteLLM's SageMaker signer ignores api_key and can use
+            # AWS_BEARER_TOKEN_BEDROCK from the environment instead of SigV4.
             raise ValueError("Refusing Bedrock bearer token fallback for SageMaker")
         if provider == "azure" and getattr(self, "_azure_ad", False):
             if azure_ad_token is None:
@@ -1520,7 +1822,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                 params["api_base"] = url[:-len(suffix)]
         if provider in AWS_REQUEST_PROVIDERS:
             model_region = (
-                _get_bedrock_model_region(transport_model or model, getattr(self, "_bedrock_model_id", None))
+                _get_bedrock_model_region(transport_model or model, self._bedrock_model_id_for(model))
                 if provider == "bedrock" else None
             )
             if model_region:
@@ -1533,7 +1835,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             )
             if not uses_bedrock_bearer:
                 if any(os.environ.get(variable) for variable in LITELLM_AWS_CREDENTIAL_SELECTOR_ENV_VARS):
-                    # LiteLLM 1.101.0 resolves these selectors ahead of explicit
+                    # LiteLLM resolves these selectors ahead of explicit
                     # request credentials, which would replace the isolated keys.
                     raise ValueError(f"Refusing ambient LiteLLM AWS credential selector for provider {provider}")
                 aws_request_credentials = dict(aws_request_credentials or {})
@@ -1560,6 +1862,33 @@ class LiteLLMAIHandler(BaseAiHandler):
         if request_headers is not None:
             params["headers"] = request_headers
         return self._finalize_provider_request_params(provider, params)
+
+    @staticmethod
+    def _with_openrouter_attribution(headers: dict) -> dict:
+        """Attribute OpenRouter requests without overriding explicit headers."""
+        normalized = {name.lower(): value for name, value in headers.items()}
+        if "http-referer" in normalized:
+            site_url = normalized["http-referer"]
+        else:
+            site_url = litellm.get_secret("OR_SITE_URL") or _OPENROUTER_APP_URL
+
+        if "x-openrouter-title" in normalized:
+            title = normalized["x-openrouter-title"]
+        elif "x-title" in normalized:
+            title = normalized["x-title"]
+        else:
+            title = litellm.get_secret("OR_APP_NAME") or _OPENROUTER_APP_TITLE
+
+        other_headers = {
+            name: value for name, value in headers.items()
+            if name.lower() not in ("http-referer", "x-openrouter-title", "x-title")
+        }
+        return {
+            **other_headers,
+            "HTTP-Referer": site_url,
+            "X-OpenRouter-Title": title,
+            "X-Title": title,  # Keep LiteLLM's legacy title consistent.
+        }
 
     def _finalize_provider_request_params(self, provider: str | None, params: dict) -> dict:
         """Merge request-local headers and reject LiteLLM's process-wide header fallback."""
@@ -1590,17 +1919,17 @@ class LiteLLMAIHandler(BaseAiHandler):
             params["headers"] = request_headers
         elif getattr(litellm, "headers", None):
             raise ValueError(f"Refusing process-wide LiteLLM headers fallback for provider {provider or 'unknown'}")
+        if provider == "openrouter":
+            params["headers"] = self._with_openrouter_attribution(request_headers)
         return params
 
     def _requires_streaming(self, model: str) -> bool:
         """Return whether this model requires streaming after OpenAI/Azure routing."""
-        def normalize(candidate: str) -> str:
-            while candidate.startswith(("azure/", "openai/")):
-                candidate = candidate.removeprefix("azure/").removeprefix("openai/")
-            return candidate
-
-        normalized_model = normalize(model)
-        return any(normalize(candidate) == normalized_model for candidate in self.streaming_required_models)
+        normalized_model = _strip_openai_azure_prefixes(model)
+        return any(
+            _strip_openai_azure_prefixes(candidate) == normalized_model
+            for candidate in self.streaming_required_models
+        )
 
     def _force_streaming_for_request(self, custom_llm_provider, api_base) -> bool:
         """Return whether an OpenAI-compatible endpoint requires streaming."""
@@ -1636,7 +1965,10 @@ class LiteLLMAIHandler(BaseAiHandler):
         )
 
     def prepare_logs(self, response, system, user, resp, finish_reason):
-        response_log = response.dict().copy()
+        if hasattr(response, "model_dump"):
+            response_log = response.model_dump().copy()
+        else:
+            response_log = response.dict().copy()
         response_log['system'] = system
         response_log['user'] = user
         response_log['output'] = resp
@@ -1667,7 +1999,10 @@ class LiteLLMAIHandler(BaseAiHandler):
                     cost_response = response
                     if not isinstance(response, dict) and not hasattr(response, "model_dump"):
                         cost_response = response.dict()
-                    cost_usd = litellm.completion_cost(completion_response=cost_response, model=model)
+                    base_models = get_settings().get("litellm.base_models") or {}
+                    base_model = base_models.get(model) if isinstance(base_models, dict) else None
+                    extra = {"base_model": base_model} if base_model else {}
+                    cost_usd = litellm.completion_cost(completion_response=cost_response, model=model, **extra)
             except Exception as e:
                 # Treat missing model pricing or insufficient usage as an unavailable call cost.
                 # Retain the successful call so the collector marks the aggregate safely.
@@ -1763,6 +2098,86 @@ class LiteLLMAIHandler(BaseAiHandler):
             )
             return False
 
+    @classmethod
+    def _openrouter_gemini_supports_reasoning(cls, model: str) -> bool:
+        """Probe ``gemini/`` and ``vertex_ai/`` metadata for scoped OpenRouter Google models.
+
+        LiteLLM's bundled cost map has no bare, ``google/``, or ``openrouter/``
+        entries for Gemini 4 ids; their reasoning metadata lives under ``gemini/``
+        and ``vertex_ai/``. Callers invoke this only when the resolved request
+        provider is OpenRouter, so non-OpenRouter overrides and bare direct
+        Gemini 4 ids stay off the reasoning path.
+        """
+        if not model.startswith("openrouter/"):
+            return False
+        segments = model.removeprefix("openrouter/").split("/")
+        if (
+            len(segments) != 2
+            or segments[0] != "google"
+            or segments[-1] not in cls._GEMINI_LOW_FLOOR_CEILING
+        ):
+            return False
+        bare = segments[-1]
+        try:
+            return any(
+                cls._model_cost_entry_supports_reasoning(candidate)
+                for candidate in (f"gemini/{bare}", f"vertex_ai/{bare}")
+            )
+        except Exception as e:
+            get_logger().warning(
+                f"Failed to probe litellm reasoning metadata for {model}: {e}"
+            )
+            return False
+
+    @staticmethod
+    def _litellm_supports_temperature(
+        model: str,
+        custom_llm_provider: str | None = None,
+    ) -> bool:
+        """Probe litellm's parameter metadata for temperature support.
+
+        The list returned by ``litellm.get_supported_openai_params`` is the
+        provider's canonical parameters, so temperature disappears for providers
+        that reject it. Like ``_litellm_supports_reasoning``, the lookup is
+        exact per spelling, so every suffix of the id is probed after stripping
+        the leading ``openrouter/`` segment, plus the ``xai/``-prefixed bare
+        name, to mirror the old ``endswith("/<id>")`` membership. The caller
+        passes the api-key-guard-resolved provider when it has one, which skips
+        the probe's own bare-model resolution inside ``get_supported_openai_params``
+        (openai-compatible providers still map through their own config, but that
+        internal step never touches the snapshotted api key). Models litellm
+        does not know raise and are treated as not supporting temperature: the
+        same safe default as the reasoning gate, so an unknown endpoint never
+        receives a parameter that might be rejected.
+        """
+        probe = model
+        if probe.startswith("openrouter/"):
+            probe = probe.removeprefix("openrouter/")
+        segments = probe.split("/")
+        candidates = []
+        for i in range(len(segments)):
+            candidates.append("/".join(segments[i:]))
+            if i == len(segments) - 1:
+                candidates.append(f"xai/{segments[-1]}")
+        probe_failure = None
+        for candidate in candidates:
+            try:
+                supported_params = litellm.get_supported_openai_params(
+                    model=candidate,
+                    custom_llm_provider=custom_llm_provider or None,
+                ) or []
+            except Exception as e:
+                if probe_failure is None:
+                    probe_failure = e
+                continue
+            if "temperature" in supported_params:
+                return True
+        if probe_failure is not None:
+            get_logger().warning(
+                f"Failed to probe litellm temperature metadata for {model}: {probe_failure}"
+            )
+        return False
+
     @staticmethod
     def _model_cost_entry_supports_reasoning(model: str) -> bool:
         """Return whether the bundled cost map flags one exact model id as reasoning-capable.
@@ -1788,6 +2203,41 @@ class LiteLLMAIHandler(BaseAiHandler):
         normalized = model.lower().replace("_", "-").replace(".", "-")
         return re.search(r"claude(?:-|$)", normalized) is not None
 
+    _GEMINI_LOW_FLOOR_CEILING: dict[str, str] = {
+        "gemini-3.7-flash": "high",
+        "gemini-3.8-flash": "high",
+        "gemini-4-argon": "high",
+        "gemini-4-hydrogen": "xhigh",
+    }
+
+    @classmethod
+    def _gemini_reasoning_ceiling_for(cls, model: str) -> str | None:
+        """Return the highest documented thinking level for a low-floor Gemini model.
+
+        These ids omit ``minimal`` (clamped to ``low`` on the direct path) and
+        ``none`` (clamped to ``low`` on the OpenRouter path), and cap upper
+        reasoning efforts at the returned ceiling.
+        """
+        normalized_model = model.rsplit(":", 1)[0] if model.startswith("openrouter/") else model
+        for gemini_id, ceiling in cls._GEMINI_LOW_FLOOR_CEILING.items():
+            if normalized_model == gemini_id or normalized_model.endswith("/" + gemini_id):
+                return ceiling
+        return None
+
+    @classmethod
+    def _clamp_gemini_reasoning_effort(cls, model: str, reasoning_effort: str) -> str:
+        """Clamp unsupported Gemini reasoning efforts to the model's documented bounds."""
+        ceiling = cls._gemini_reasoning_ceiling_for(model)
+        if ceiling is None:
+            return reasoning_effort
+        if reasoning_effort == "minimal":
+            return "low"
+        if reasoning_effort == "max":
+            return ceiling
+        if reasoning_effort == "xhigh" and ceiling == "high":
+            return "high"
+        return reasoning_effort
+
     @staticmethod
     def _grok_reasoning_levels_for(model: str) -> set[str] | None:
         """Return the reasoning-effort levels accepted by a registered Grok model."""
@@ -1800,6 +2250,69 @@ class LiteLLMAIHandler(BaseAiHandler):
             ),
             None,
         )
+
+    @classmethod
+    def _clamp_openrouter_reasoning_effort(
+        cls, model: str, reasoning_effort: str, reasoning_max_tokens: int = 0
+    ) -> str:
+        """Apply every OpenRouter-side reasoning-effort clamp and return the level requested.
+
+        Both the request builder and get_output_token_reserve route through this, so a clamp
+        added for one model family cannot be missing from the output-token reserve and leave
+        it disagreeing with the reasoning object actually sent.
+        """
+        if not reasoning_effort:
+            return reasoning_effort
+
+        if reasoning_effort == ReasoningEffort.MINIMAL.value and reasoning_max_tokens <= 0:
+            # Every GPT-6 model page omits "minimal", so PR-Agent corrects an explicit
+            # "minimal" to "low". A positive budget still takes precedence below, which is why
+            # this is skipped when one is configured.
+            gpt6_model = model.removeprefix("openrouter/")
+            if gpt6_model.endswith(GPT6_OPENROUTER_ROUTING_SUFFIXES):
+                gpt6_model = gpt6_model.rsplit(":", 1)[0]
+            if cls._gpt6_model_name(gpt6_model) in GPT6_MODELS:
+                get_logger().info(
+                    f"{model} does not support reasoning_effort='minimal'; using 'low' instead."
+                )
+                reasoning_effort = ReasoningEffort.LOW.value
+
+        if reasoning_effort == ReasoningEffort.NONE.value:
+            # The pages of GPT6_MODELS_WITHOUT_NONE_EFFORT members omit "none", so PR-Agent
+            # corrects an explicit "none" to "low". That branch would otherwise be reached
+            # ahead of the token budget and win, discarding the budget, so correcting the value
+            # is what lets a configured budget apply. Clamp regardless of budget.
+            gpt6_model = model.removeprefix("openrouter/")
+            if gpt6_model.endswith(GPT6_OPENROUTER_ROUTING_SUFFIXES):
+                gpt6_model = gpt6_model.rsplit(":", 1)[0]
+            if cls._gpt6_model_name(gpt6_model) in GPT6_MODELS_WITHOUT_NONE_EFFORT:
+                get_logger().info(
+                    f"{model} does not support reasoning_effort='none'; using 'low' instead."
+                )
+                reasoning_effort = ReasoningEffort.LOW.value
+
+        clamped_effort = cls._clamp_grok_reasoning_effort(model, reasoning_effort)
+        if clamped_effort != reasoning_effort:
+            get_logger().info(
+                f"Grok model {model} does not support reasoning_effort="
+                f"'{reasoning_effort}'; using '{clamped_effort}' instead."
+            )
+            reasoning_effort = clamped_effort
+
+        gemini_ceiling = cls._gemini_reasoning_ceiling_for(model)
+        if gemini_ceiling is not None:
+            if reasoning_effort == "none":
+                get_logger().info(
+                    f"Gemini model {model} does not support reasoning_effort='none'; using 'low' instead."
+                )
+                reasoning_effort = "low"
+            elif reasoning_effort == "max" or (reasoning_effort == "xhigh" and gemini_ceiling == "high"):
+                get_logger().info(
+                    f"Gemini model {model} does not support reasoning_effort="
+                    f"'{reasoning_effort}'; using '{gemini_ceiling}' instead."
+                )
+                reasoning_effort = gemini_ceiling
+        return reasoning_effort
 
     @classmethod
     def _clamp_grok_reasoning_effort(cls, model: str, reasoning_effort: str) -> str:
@@ -1815,11 +2328,12 @@ class LiteLLMAIHandler(BaseAiHandler):
             return "xhigh" if "xhigh" in grok_levels else "high"
         return "low"
 
-    def _resolve_reasoning_effort(self, model: str, configured_effort) -> str:
-        """Validate and normalize a configured reasoning effort for this model."""
+    @staticmethod
+    def _validate_reasoning_effort(configured_effort) -> str:
+        """Normalize a configured reasoning effort, falling back to MEDIUM for an unknown level."""
         try:
             ReasoningEffort(configured_effort)
-            reasoning_effort = configured_effort
+            return configured_effort
         except (ValueError, TypeError):
             reasoning_effort = ReasoningEffort.MEDIUM.value
             if configured_effort is not None:
@@ -1827,11 +2341,16 @@ class LiteLLMAIHandler(BaseAiHandler):
                     f"Invalid reasoning_effort '{configured_effort}' in config. "
                     f"Using default '{reasoning_effort}'. Valid values: {[e.value for e in ReasoningEffort]}"
                 )
+            return reasoning_effort
 
+    def _resolve_reasoning_effort(self, model: str, configured_effort) -> str:
+        """Validate a configured reasoning effort and clamp it to this model's supported levels."""
+        reasoning_effort = self._validate_reasoning_effort(configured_effort)
         clamped_effort = self._clamp_grok_reasoning_effort(model, reasoning_effort)
+        clamped_effort = self._clamp_gemini_reasoning_effort(model, clamped_effort)
         if clamped_effort != reasoning_effort:
             get_logger().info(
-                f"Grok model {model} does not support reasoning_effort='{reasoning_effort}'; "
+                f"Model {model} does not support reasoning_effort='{reasoning_effort}'; "
                 f"using '{clamped_effort}' instead."
             )
         return clamped_effort
@@ -1888,13 +2407,9 @@ class LiteLLMAIHandler(BaseAiHandler):
                 effective_reasoning_effort = inherited_reasoning_effort or ""
 
         if effective_reasoning_effort:
-            clamped_effort = self._clamp_grok_reasoning_effort(model, effective_reasoning_effort)
-            if clamped_effort != effective_reasoning_effort:
-                get_logger().info(
-                    f"Grok model {model} does not support reasoning_effort="
-                    f"'{effective_reasoning_effort}'; using '{clamped_effort}' instead."
-                )
-                effective_reasoning_effort = clamped_effort
+            effective_reasoning_effort = self._clamp_openrouter_reasoning_effort(
+                model, effective_reasoning_effort, reasoning_max_tokens
+            )
 
         # Preserve explicit disablement; otherwise keep effort and max_tokens
         # mutually exclusive by preferring the token budget.
@@ -1990,11 +2505,54 @@ class LiteLLMAIHandler(BaseAiHandler):
             )
         return extended_thinking_budget_tokens, extended_thinking_max_output_tokens
 
+    @staticmethod
+    def _custom_reasoning_model() -> bool:
+        """Read config.custom_reasoning_model as a bool, so a string "false" stays off."""
+        return _as_bool_setting(
+            get_settings().config.custom_reasoning_model, setting_name="CONFIG.CUSTOM_REASONING_MODEL"
+        )
+
+    @staticmethod
+    def _configured_seed() -> int:
+        """Return config.seed as an int; -1 (no seed) when it is not a number."""
+        value = get_settings().config.get("seed", -1)
+        # int() turns True into 1 and -0.5 into 0, which would switch a fixed seed on
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            get_logger().warning(f"Ignoring invalid config.seed: {value!r}")
+            return -1
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            get_logger().warning(f"Ignoring invalid config.seed: {value!r}")
+            return -1
+
+    @classmethod
+    def _configured_max_output_tokens(cls) -> int:
+        """Return config.max_output_tokens, warning about values that would unset or undercut the cap."""
+        value = get_settings().config.get("max_output_tokens", 0)
+        output_tokens = cls._coerce_token_value(value)
+        if value is None or value is False or value == 0 or str(value).strip() in ("", "0"):
+            return 0
+        if output_tokens == 0:
+            get_logger().warning(f"Ignoring invalid config.max_output_tokens: {value!r}")
+            return 0
+        if output_tokens < 0:
+            get_logger().warning(f"Ignoring negative config.max_output_tokens: {output_tokens}")
+            return 0
+        if output_tokens < MIN_MAX_OUTPUT_TOKENS:
+            get_logger().warning(
+                f"Raising config.max_output_tokens from {output_tokens} to {MIN_MAX_OUTPUT_TOKENS}: "
+                f"smaller caps can leave no room for the answer when reasoning is enabled"
+            )
+            return MIN_MAX_OUTPUT_TOKENS
+        return output_tokens
+
     def _resolve_output_token_limit(self, model: str, openrouter_model: str | None) -> int:
         """Return the final positive output cap selected by PR-Agent request controls."""
-        output_tokens = self._coerce_token_value(get_settings().config.get("max_output_tokens", 0))
         if self._claude_thinking_mode(model) == "extended":
             _, output_tokens = self._get_claude_extended_thinking_limits()
+        else:
+            output_tokens = self._configured_max_output_tokens()
 
         if openrouter_model:
             openrouter_output_tokens = self._coerce_token_value(self._openrouter_controls.get("max_tokens", 0))
@@ -2004,7 +2562,107 @@ class LiteLLMAIHandler(BaseAiHandler):
                     if output_tokens > 0
                     else openrouter_output_tokens
                 )
-        return output_tokens if output_tokens > 0 else 0
+        return max(0, output_tokens)
+
+    def _openrouter_context_route(self, model: str) -> tuple[str, str] | None:
+        """Identify the captured official route without promoting gateways or late credentials."""
+        if type(self) is not LiteLLMAIHandler:
+            return None
+        params = getattr(self, "_provider_request_params", {}).get("openrouter", {})
+        base = params.get("api_base")
+        if not isinstance(base, str) or not re.fullmatch(r"(?ai:https://openrouter\.ai)(?::443)?/api/v1/?", base):
+            return None
+        provider_setting = self._custom_llm_provider
+        routed = self._route_model_for_request(model, provider_setting, self.deployment_id)
+        provider = self._resolve_configured_request_provider(routed, provider_setting)
+        completion_model = self._normalize_gpt5_model_for_request(routed, model, provider_setting)
+        canonical = self._canonical_openrouter_model(completion_model, provider)
+        return (base, canonical) if canonical is not None else None
+
+    async def _load_openrouter_context(self, model: str, route: tuple[str, str]) -> int | None:
+        from pr_agent.algo.token_budget import _resolve_max_tokens
+
+        base, canonical_model = route
+        lookup = partial(
+            litellm.get_model_info, custom_llm_provider="openrouter", api_base=base,
+            api_key=self._captured_api_key("openrouter"),
+        )
+        sdk_limit = await asyncio.to_thread(
+            _resolve_max_tokens, model, True, custom_llm_provider="openrouter", model_info_lookup=lookup,
+            route_api_base=base,
+        )
+        if sdk_limit is not None:
+            return sdk_limit
+        return await fetch_model_context(canonical_model.removeprefix("openrouter/"))
+
+    async def prepare_model_token_limits(self, model: str) -> None:
+        """Prepare one request-scoped metadata result before synchronous budgeting."""
+        from pr_agent.algo.token_budget import FallbackEligibleError, _resolve_max_tokens
+
+        route = self._openrouter_context_route(model)
+        if route is None:
+            return
+        # Caller-specific SDK alias sequences can differ on the same request route.
+        cache_key = (*route, model)
+        # Built-in, custom and alias priorities remain first and require no metadata request.
+        local_limit = _resolve_max_tokens(
+            model, True, custom_llm_provider="openrouter", model_info_lookup=lambda _: None,
+            route_api_base=route[0],
+        )
+        if local_limit is not None:
+            return
+        if cache_key in self._model_context_cache:
+            return
+        # Share a failed attempt with current waiters, while allowing a later call to retry.
+        failure_epoch = self._model_context_failures.get(cache_key, (0, None))[0]
+        async with self._model_context_lock:
+            if cache_key not in self._model_context_cache:
+                latest_epoch, failure = self._model_context_failures.get(cache_key, (0, None))
+                if latest_epoch != failure_epoch and failure is not None:
+                    raise failure
+                try:
+                    async with asyncio.timeout(MODEL_CONTEXT_TIMEOUT):
+                        window = await self._load_openrouter_context(model, route)
+                except (TimeoutError, FallbackEligibleError) as error:
+                    self._model_context_failures[cache_key] = (latest_epoch + 1, error)
+                    if isinstance(error, TimeoutError):
+                        get_logger().info("OpenRouter model context preparation timed out")
+                    raise
+                self._model_context_cache[cache_key] = window
+                self._model_context_failures.pop(cache_key, None)
+
+    def get_model_token_limits(self, model: str, *, ignore_max_model_tokens: bool = False) -> tuple[int, int | None]:
+        """Use prepared limits, retaining the legacy SDK lookup for unprepared callers."""
+        from pr_agent.algo import token_budget
+
+        route = self._openrouter_context_route(model)
+        provider_options = (
+            {"custom_llm_provider": "openrouter", "route_api_base": route[0]} if route is not None else {}
+        )
+        if route is None and token_budget._gpt6_budget_model(
+            model, get_settings(), self._custom_llm_provider
+        )[0] == "gpt-6.1-terra":
+            routed_model = self._route_model_for_request(model, self._custom_llm_provider, self.deployment_id)
+            request_provider = self._resolve_configured_request_provider(routed_model, self._custom_llm_provider)
+            provider_options = {
+                "custom_llm_provider": self._custom_llm_provider or request_provider or "",
+                "route_api_base": self._captured_terra_api_base(routed_model, self._custom_llm_provider),
+            }
+        cache_key = (*route, model) if route is not None else None
+        if cache_key is not None and cache_key in self._model_context_cache:
+            prepared_window = self._model_context_cache[cache_key]
+            # Reuse limit precedence and caps without querying SDK metadata again.
+            window = token_budget._resolve_max_tokens(
+                model, ignore_max_model_tokens, **provider_options,
+                model_info_lookup=lambda _: {"max_input_tokens": prepared_window},
+            )
+            if window is None:
+                token_budget._raise_unresolved_model_limit(model)
+        else:
+            window = token_budget.get_max_tokens(
+                model, ignore_max_model_tokens=ignore_max_model_tokens, **provider_options,
+            )
+        return window, token_budget.get_max_input_tokens(model, **provider_options)
 
     def get_output_token_limit(self, model: str) -> int:
         """Return the output cap that this handler will request for the supplied model."""
@@ -2012,11 +2670,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         configured_deployment_id = self.deployment_id
         routed_model = self._route_model_for_request(model, custom_llm_provider, configured_deployment_id)
         completion_model = self._normalize_gpt5_model_for_request(routed_model, model, custom_llm_provider)
-        request_provider = (
-            PROVIDER_SETTING_ALIASES.get(custom_llm_provider, custom_llm_provider)
-            if custom_llm_provider
-            else self._resolve_request_provider(routed_model)
-        )
+        request_provider = self._resolve_configured_request_provider(routed_model, custom_llm_provider)
         openrouter_model = self._canonical_openrouter_model(completion_model, request_provider)
         return self._resolve_output_token_limit(completion_model, openrouter_model)
 
@@ -2029,25 +2683,22 @@ class LiteLLMAIHandler(BaseAiHandler):
         default_output_tokens = self._coerce_token_value(default_output_tokens)
         custom_llm_provider = self._custom_llm_provider
         routed_model = self._route_model_for_request(model, custom_llm_provider, self.deployment_id)
-        request_provider = (
-            PROVIDER_SETTING_ALIASES.get(custom_llm_provider, custom_llm_provider)
-            if custom_llm_provider
-            else self._resolve_request_provider(routed_model)
-        )
+        request_provider = self._resolve_configured_request_provider(routed_model, custom_llm_provider)
         openrouter_model = self._canonical_openrouter_model(
             routed_model, request_provider
         )
         if not openrouter_model:
             return default_output_tokens
 
-        reasoning_effort = str(
-            self._openrouter_controls.get("reasoning_effort", "") or ""
-        ).strip().lower()
-        reasoning_effort = self._clamp_grok_reasoning_effort(
-            openrouter_model, reasoning_effort
-        )
         reasoning_tokens = self._coerce_token_value(
             self._openrouter_controls.get("reasoning_max_tokens", 0)
+        )
+        # Route through the same clamp the request builder uses: if that request will send a
+        # reasoning token budget, this reserve has to account for it.
+        reasoning_effort = self._clamp_openrouter_reasoning_effort(
+            openrouter_model,
+            str(self._openrouter_controls.get("reasoning_effort", "") or "").strip().lower(),
+            reasoning_tokens,
         )
         if reasoning_effort == "none" or reasoning_tokens <= 0:
             return default_output_tokens
@@ -2069,9 +2720,10 @@ class LiteLLMAIHandler(BaseAiHandler):
         image_path: str | None = None,
     ) -> list[dict]:
         """Build the exact message payload for normalized prompt strings."""
+        system_prompt = append_protected_system_instructions(system_prompt)
         combine_prompts = (
             self._uses_user_message_only(model)
-            or get_settings().config.custom_reasoning_model
+            or self._custom_reasoning_model()
         )
         if combine_prompts:
             user_prompt = f"{system_prompt}\n\n\n{user_prompt}"
@@ -2121,7 +2773,10 @@ class LiteLLMAIHandler(BaseAiHandler):
             "budget_tokens": extended_thinking_budget_tokens
         }
         if get_verbosity_level() >= 2:
-            get_logger().info(f"Adding max output tokens {extended_thinking_max_output_tokens} to model {model}, extended thinking budget tokens: {extended_thinking_budget_tokens}")
+            get_logger().info(
+                f"Adding max output tokens {extended_thinking_max_output_tokens} to model {model}, "
+                f"extended thinking budget tokens: {extended_thinking_budget_tokens}"
+            )
         kwargs["max_tokens"] = extended_thinking_max_output_tokens
 
         # temperature may only be set to 1 when thinking is enabled
@@ -2132,9 +2787,9 @@ class LiteLLMAIHandler(BaseAiHandler):
         return kwargs
 
     @staticmethod
-    def _validated_model_name_list(setting_name: str) -> list[str]:
+    def _validated_model_name_list(setting_name: str, settings=None) -> list[str]:
         """Return a stripped config list of model names, or an empty list when malformed."""
-        value = get_settings().config.get(setting_name, []) or []
+        value = (settings or get_settings()).config.get(setting_name, []) or []
         if not value:
             return []
         if not isinstance(value, list) or not all(
@@ -2152,7 +2807,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         """Return whether a Claude model requires the adaptive thinking API."""
         normalized_model = model.lower().replace("_", "-").replace(".", "-")
         return re.search(
-            r"claude-(?:opus-4-(?:7|8)|(?:opus|sonnet|fable)-5)(?:[^0-9]|$)",
+            r"claude-(?:opus-4-(?:7|8)|(?:opus|sonnet|fable)-5|haiku-5-5)(?:[^0-9]|$)",
             normalized_model,
         ) is not None
 
@@ -2162,6 +2817,14 @@ class LiteLLMAIHandler(BaseAiHandler):
             isinstance(model, str)
             and model.strip() in self.claude_adaptive_thinking_models_override
         ) or self._is_claude_adaptive_thinking_model(model)
+
+    def _is_claude_model(self, model: str) -> bool:
+        """Treat models listed in a Claude thinking override as Claude, for opaque Bedrock ARNs."""
+        return isinstance(model, str) and (
+            "claude" in model.lower()
+            or model.strip() in self.claude_adaptive_thinking_models_override
+            or model.strip() in self.claude_extended_thinking_models
+        )
 
     def _configure_claude_adaptive_thinking(self, model: str, kwargs: dict) -> dict:
         """Configure thinking for Claude models that reject token budgets."""
@@ -2175,8 +2838,8 @@ class LiteLLMAIHandler(BaseAiHandler):
         )
         # Adaptive-thinking Claude models have sampling parameters removed, so
         # never send temperature here. This pop is load-bearing rather than
-        # defensive: NO_SUPPORT_TEMPERATURE_MODELS covers most of these ids
-        # after #2400/#2449, but not all of them. It carries
+        # defensive: litellm's parameter metadata still reports temperature for
+        # these ids, so it would otherwise reach the model. It carries
         # bedrock/anthropic.claude-opus-4-7-v1:0 and
         # bedrock/us.anthropic.claude-opus-4-7 without the two combined, so for
         # bedrock/us.anthropic.claude-opus-4-7-v1:0 this line is the only thing
@@ -2184,21 +2847,26 @@ class LiteLLMAIHandler(BaseAiHandler):
         kwargs.pop("temperature", None)
         return kwargs
 
-    def add_litellm_callbacks(self, kwargs) -> dict:
+    @staticmethod
+    def _capture_log_context(probe_key: str, message: str) -> dict:
+        """Read the command and PR URL of the current request out of the logging context.
+
+        The probe record is matched by identity, so a concurrent request adding
+        its own sink at the same time cannot capture this request's context nor
+        leak its own into it.
+        """
         probe = object()
         captured_extra = []
 
-        def capture_logs(message):
+        def capture_logs(logged_message):
             # Parsing the log message and context
-            record = message.record
-            extra = record.get("extra") or {}
-            if extra.get("litellm_callbacks_probe") is not probe:
+            extra = logged_message.record.get("extra") or {}
+            if extra.get(probe_key) is not probe:
                 return
             log_entry = {}
-            if extra.get("command") is not None:
-                log_entry.update({"command": extra["command"]})
-            if extra.get("pr_url") is not None:
-                log_entry.update({"pr_url": extra["pr_url"]})
+            for key in ("command", "pr_url"):
+                if extra.get(key) is not None:
+                    log_entry[key] = extra[key]
 
             # Append the captured request context.
             captured_extra.append(log_entry)
@@ -2206,12 +2874,16 @@ class LiteLLMAIHandler(BaseAiHandler):
         # Adding the custom sink to Loguru
         handler_id = get_logger().add(capture_logs)
         try:
-            get_logger().debug("Capturing logs for litellm callbacks",
-                               litellm_callbacks_probe=probe)
+            get_logger().debug(message, **{probe_key: probe})
         finally:
             get_logger().remove(handler_id)
 
-        context = captured_extra[0] if len(captured_extra) > 0 else {}
+        return captured_extra[0] if len(captured_extra) > 0 else {}
+
+    def add_litellm_callbacks(self, kwargs) -> dict:
+        context = self._capture_log_context(
+            "litellm_callbacks_probe", "Capturing logs for litellm callbacks",
+        )
 
         command = context.get("command", "unknown")
         pr_url = context.get("pr_url", "unknown")
@@ -2252,36 +2924,14 @@ class LiteLLMAIHandler(BaseAiHandler):
         e.g. {"command":"improve","pr_url":"https://..."}. Returns an empty string when
         no context is available.
         """
-        # The probe record is matched by identity, so a concurrent request adding
-        # its own sink at the same time cannot capture this request's context nor
-        # leak its own into it.
-        probe = object()
-        captured_extra = []
-
-        def capture_logs(message):
-            extra = message.record.get("extra") or {}
-            if extra.get("user_field_probe") is not probe:
-                return
-            log_entry = {}
-            if extra.get("command") is not None:
-                log_entry.update({"command": extra["command"]})
-            if extra.get("pr_url") is not None:
-                log_entry.update({"pr_url": extra["pr_url"]})
-            captured_extra.append(log_entry)
-
-        handler_id = get_logger().add(capture_logs)
-        try:
-            get_logger().debug("Capturing the request context for the user field",
-                               user_field_probe=probe)
-        finally:
-            get_logger().remove(handler_id)
-
-        context = captured_extra[0] if len(captured_extra) > 0 else {}
+        context = self._capture_log_context(
+            "user_field_probe", "Capturing the request context for the user field",
+        )
         if not context:
             return ""
         # Cap the individual values before serialization, so the result stays
         # valid JSON: slicing the serialized string could cut through closing
-        # quotes and braces. 30 chars cover every tool command; 200 chars of
+        # quotes and braces. 30 chars cover every command; 200 chars of
         # pr_url keep the total under 256 with the JSON overhead.
         for key, max_len in (("command", 30), ("pr_url", 200)):
             value = context.get(key)
@@ -2289,12 +2939,100 @@ class LiteLLMAIHandler(BaseAiHandler):
                 context[key] = value[:max_len]
         return json.dumps(context, separators=(",", ":"))
 
+    def _add_request_session_id(self, kwargs: dict) -> None:
+        """Group every command run against the same PR into one LiteLLM session.
+
+        Sends the proxy's session id header and passes the same value as
+        litellm_session_id. Explicitly configured headers win, so an operator
+        can override the value.
+        """
+        if not _as_bool_setting(
+            get_settings().litellm.get("add_session_id_to_requests", False),
+            setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
+        ):
+            return
+        headers = dict(kwargs.get("headers") or {})
+        session_id = next(
+            (value for name, value in headers.items() if name.lower() == "x-litellm-session-id"), None,
+        )
+        if session_id is None:
+            session_id = self._get_request_session_id()
+            headers["x-litellm-session-id"] = session_id
+            kwargs["headers"] = headers
+        # The SDK derives provider session headers, such as OpenCode Go's
+        # required x-opencode-session, from this parameter, not the proxy header.
+        # Reusing an explicit header keeps the proxy and the provider on one session.
+        kwargs["litellm_session_id"] = session_id
+
+    def _get_request_session_id(self) -> str:
+        """Build a stable LiteLLM session id.
+
+        LiteLLM stores this value in the session_id column of its spend logs, so
+        every command run against the same PR shares one session. The header only
+        accepts alphanumerics, hyphens and underscores, so the URL is normalized
+        to that character set. Without PR context (doctor pings, health probes)
+        returns a per-process id, since providers such as OpenCode Go reject
+        requests without one.
+        """
+        context = self._capture_log_context(
+            "session_id_probe", "Capturing the request context for the session id",
+        )
+        pr_url = context.get("pr_url")
+        if not isinstance(pr_url, str) or not pr_url:
+            return _PROCESS_SESSION_ID
+        parsed = urlparse(pr_url)
+        raw = f"{parsed.netloc.rpartition('@')[2]}{parsed.path}" if parsed.netloc else pr_url
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "-", raw)
+        slug = re.sub(r"-{2,}", "-", slug).strip("-_").lower()
+        if not slug:
+            return _PROCESS_SESSION_ID
+        # Different URLs can normalize to the same slug, and long repository
+        # paths can push the PR number past the cutoff. Append a digest of the
+        # raw URL and reserve room for it before truncating the readable part,
+        # so unrelated PRs never share a session. The "pr-agent-" prefix also
+        # keeps the id above LiteLLM's 8-character minimum.
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        prefix = "pr-agent-"
+        slug_budget = 128 - len(prefix) - len(digest) - 1
+        slug = slug[:slug_budget].rstrip("-_")
+        return f"{prefix}{slug}-{digest}"
+
     @property
     def deployment_id(self):
         """
         Returns the deployment ID for the OpenAI API.
         """
         return get_settings().get("OPENAI.DEPLOYMENT_ID", None)
+
+    def prompt_cache_active(self, model: str, *, prompt_tokens: int | None = None) -> bool:
+        """Whether the shared-prefix prompt cache will apply to this model's calls.
+
+        The chunk runners stagger their first call when it is, so sibling chunks read
+        the cache entry the first one writes instead of each writing their own (#4876).
+        Uses the same gates as the request path: injection points configured, a model
+        that honors them, and — when the caller knows the shared prompt's token count —
+        a prefix that clears the model's ``prompt_cache_min_tokens``. Below that
+        minimum Anthropic silently does not cache, so staggering would only add
+        latency. Best effort like the call-time warning: a missing token count or a
+        metadata gap skips the length check, never the call.
+        """
+        points = self._resolve_cache_control_injection_points()
+        # A role: user or index: -1 point caches through the chunk's own diff, so
+        # siblings can never read it and the stagger only adds latency; gate on a
+        # system point to keep it to the shared prefix.
+        if not any(isinstance(point, dict) and point.get("role") == "system" for point in points or []):
+            return False
+        if not self._is_claude_model(model):
+            return False
+        if prompt_tokens is not None:
+            try:
+                min_tokens = litellm.get_model_info(model).get("prompt_cache_min_tokens")
+            except Exception:
+                return True
+            if isinstance(min_tokens, int) and not isinstance(min_tokens, bool) and min_tokens > 0:
+                if prompt_tokens < min_tokens:
+                    return False
+        return True
 
     @staticmethod
     def _resolve_cache_control_injection_points():
@@ -2321,6 +3059,177 @@ class LiteLLMAIHandler(BaseAiHandler):
             raise ValueError("LITELLM.CACHE_CONTROL_INJECTION_POINTS must be a JSON/TOML array")
         return cache_control_injection_points
 
+    @staticmethod
+    def _resolve_bedrock_guardrail_config():
+        """Build the Bedrock Converse ``guardrailConfig`` from the [bedrock] settings.
+
+        Returns None when no guardrail is configured. Raises ValueError on an incomplete or invalid
+        configuration so it surfaces as a config error instead of being retried.
+        """
+        identifier = str(get_settings().get("BEDROCK.GUARDRAIL_IDENTIFIER", "") or "").strip()
+        version = str(get_settings().get("BEDROCK.GUARDRAIL_VERSION", "") or "").strip()
+        trace = str(get_settings().get("BEDROCK.GUARDRAIL_TRACE", "") or "disabled").strip().lower()
+        if not identifier and not version:
+            return None
+        if not identifier or not version:
+            raise ValueError("BEDROCK.GUARDRAIL_IDENTIFIER and BEDROCK.GUARDRAIL_VERSION must be set together")
+        if trace not in ("enabled", "enabled_full", "disabled"):
+            raise ValueError("BEDROCK.GUARDRAIL_TRACE must be one of: enabled, enabled_full, disabled")
+        return {"guardrailIdentifier": identifier, "guardrailVersion": version, "trace": trace}
+
+    @staticmethod
+    def _check_bedrock_guardrail_route(guardrail_config, model: str, request_provider: str | None) -> None:
+        """Fail closed for Bedrock routes that would silently drop the guardrail."""
+        if not guardrail_config:
+            return
+        # Unprefixed Bedrock models fall back to LiteLLM's version-dependent route inference (e.g. InvokeModel).
+        if request_provider == "bedrock_mantle" or (
+            request_provider == "bedrock" and not model.removeprefix("bedrock/").startswith("converse/")
+        ):
+            raise ValueError("Bedrock guardrails require the Converse route; use a 'bedrock/converse/' model")
+
+    def _split_system_prompt_for_skills_cache(self, messages: list[dict], model: str, injection_points) -> None:
+        """Add a cache breakpoint at the end of the shared skills prefix (#4007).
+
+        The review commands open their system prompts with an identical skills block, so marking
+        that block lets Anthropic read one cache entry across /review, /describe and /improve
+        instead of writing one per command. The command-specific remainder keeps its own breakpoint
+        rather than losing it, so a command that repeats still reads its whole system prompt; the
+        price is a second breakpoint slot of the four Anthropic allows, not a smaller cache.
+        Only applies to Anthropic Claude models when a configured injection point targets the
+        system message and the rendered prefix matches; every other request keeps the plain
+        system string. Splitting at the prefix is safe because the two text blocks concatenate
+        back to the original content.
+        """
+        if not injection_points or not self._is_claude_model(model):
+            return
+        system_point = next(
+            (point for point in injection_points if isinstance(point, dict) and point.get("role") == "system"),
+            None,
+        )
+        if system_point is None:
+            return
+        system_index = next(
+            (index for index, message in enumerate(messages) if message.get("role") == "system"),
+            None,
+        )
+        if system_index is None:
+            return
+        content = messages[system_index].get("content")
+        if not isinstance(content, str):
+            return
+        prefix = render_skills_prefix(skills_context=get_skills_context())
+        if not prefix or not content.startswith(prefix):
+            return
+        control = system_point.get("control") or {"type": "ephemeral"}
+        messages[system_index]["content"] = [
+            {"type": "text", "text": prefix, "cache_control": control},
+            {"type": "text", "text": content[len(prefix):], "cache_control": control},
+        ]
+
+    @staticmethod
+    def _warn_prompt_cache_conditions(
+        model: str, system: str, user: str, injection_points, request_provider: str | None = None
+    ) -> None:
+        """Warn once per process when an enabled prompt-cache config cannot take effect.
+
+        LiteLLM skips Anthropic prompt caching silently when the model does not support it or
+        the cached prefix stays below the model's ``prompt_cache_min_tokens``. Both conditions
+        are knowable before the call, so surface them instead of leaving the operator blind.
+        Best effort: a metadata gap or estimate failure skips the check, never fails the call.
+        """
+        if not isinstance(model, str) or not model:
+            return
+        is_claude_named = "claude" in model.lower()
+        is_anthropic_provider = request_provider in _ANTHROPIC_CACHE_REQUEST_PROVIDERS
+        if not is_claude_named and not is_anthropic_provider:
+            # cache_control_injection_points is an Anthropic-only kwarg; a config pointing at
+            # another provider (or a model identifier that cannot resolve as Anthropic) will
+            # never attach, so warn instead of silently dropping it in a debug line.
+            _log_anthropic_cache_warning(
+                model, "the request does not route to an Anthropic Claude model"
+            )
+            return
+        try:
+            supports = litellm.utils.supports_prompt_caching(model)
+        except Exception:
+            return
+        if supports is False and is_claude_named:
+            # Conclusive only for a model identifier we recognize; a provider-aliased model
+            # (e.g. anthropic/my-deployment) may simply be absent from litellm's cost map.
+            _log_anthropic_cache_warning(model, "the model does not support prompt caching")
+            return
+        try:
+            min_tokens = litellm.get_model_info(model).get("prompt_cache_min_tokens")
+        except Exception:
+            return
+        if not isinstance(min_tokens, int) or isinstance(min_tokens, bool) or min_tokens <= 0:
+            return
+        cached_tokens = LiteLLMAIHandler._estimate_cached_prefix_tokens(system, user, injection_points)
+        if 0 < cached_tokens < min_tokens:
+            _log_anthropic_cache_warning(
+                model,
+                f"the cached prefix is below the model's {min_tokens} token minimum",
+            )
+
+    @staticmethod
+    def _estimate_cached_prefix_tokens(system: str, user: str, injection_points) -> int:
+        """Estimate the tokens in the prompt segment the injection points will cache.
+
+        A cache_control breakpoint caches everything from the start of the prompt up to the
+        targeted message, so the estimate counts the targeted messages plus every message
+        before them (system, then user in this handler's call shape). Returns 0 when none of
+        the points targets a supported role or the estimate cannot be produced, which skips
+        the below-minimum check entirely.
+        """
+        targets_user = any(
+            isinstance(point, dict) and point.get("role") == "user" for point in injection_points
+        )
+        if not any(isinstance(point, dict) and point.get("role") in ("system", "user")
+                   for point in injection_points):
+            return 0
+        try:
+            from pr_agent.algo.token_handler import TokenEncoder
+
+            encoder = TokenEncoder.get_token_encoder("anthropic/claude")
+            system_tokens = len(encoder.encode(system or "", disallowed_special=()))
+            user_tokens = len(encoder.encode(user or "", disallowed_special=())) if targets_user else 0
+        except Exception:
+            system_tokens = len(system or "") // 4
+            user_tokens = len(user or "") // 4
+        cached_tokens = system_tokens + (user_tokens if targets_user else 0)
+        cached_framing = _CACHE_MESSAGE_FRAMING_ALLOWANCE * (2 if targets_user else 1) + _CACHE_REPLY_FRAMING_ALLOWANCE
+        return cached_tokens + cached_framing
+
+    @staticmethod
+    async def _image_url_error(img_path: str) -> str | None:
+        """Return an error message when the image URL is unsafe or unreachable, else None.
+
+        The probe is https-only and follows at most MAX_SAFE_REDIRECTS redirects, validating
+        every hop against the SSRF guard, so a comment cannot aim PR-Agent at an internal
+        address or a long redirect chain.
+        """
+
+        async def _status(response, _url):
+            return response.status
+
+        try:
+            timeout = aiohttp.ClientTimeout(total=_IMAGE_HEAD_TIMEOUT_SECONDS)
+            async with (
+                asyncio.timeout(_IMAGE_HEAD_TIMEOUT_SECONDS),
+                aiohttp.ClientSession(timeout=timeout, trust_env=True) as session,
+            ):
+                status = await with_safe_redirects(session, img_path, _status, method="HEAD")
+        except Exception as e:
+            get_logger().error(f"Error fetching image: {img_path}", e)
+            return f"Error fetching image: {img_path}"
+        if status is None:
+            get_logger().error(f"Blocked unsafe or over-redirecting image URL: {img_path}")
+            return _IMAGE_NOT_ALIVE_MESSAGE
+        if status == 404:
+            return _IMAGE_NOT_ALIVE_MESSAGE
+        return None
+
     async def chat_completion(self, model: str, system: str, user: str, temperature: float = 0.2, img_path: str = None):
         configured_deployment_id = self.deployment_id
         return await self._chat_completion_with_retry(
@@ -2334,7 +3243,8 @@ class LiteLLMAIHandler(BaseAiHandler):
 
     @retry(
         retry=retry_if_exception(_should_retry_same_model),
-        stop=stop_after_attempt(MODEL_RETRIES),
+        stop=_stop_same_model_retries,
+        wait=_same_model_retry_wait,
         reraise=True,  # surface the provider's error; RetryError hides the reason
     )
     async def _chat_completion_with_retry(
@@ -2347,43 +3257,31 @@ class LiteLLMAIHandler(BaseAiHandler):
         *,
         configured_deployment_id: str | None,
     ):
+        # This LiteLLM setting must cover PR-Agent's own diagnostics as well as
+        # LiteLLM callbacks; otherwise DEBUG logs still contain the full diff.
+        hide_message_logs = _message_logging_disabled(get_settings())
         # Validate config-derived kwargs before the try/except below, so a malformed value raises a
         # ValueError config error instead of being wrapped as openai.APIError and retried.
         cache_control_injection_points = self._resolve_cache_control_injection_points()
-        client_retries = _configured_client_retries()
+        bedrock_guardrail_config = self._resolve_bedrock_guardrail_config()
         custom_llm_provider = self._custom_llm_provider
         user_model = model
         routed_model = self._route_model_for_request(user_model, custom_llm_provider, configured_deployment_id)
         completion_model = self._normalize_gpt5_model_for_request(routed_model, user_model, custom_llm_provider)
-        request_provider = (
-            PROVIDER_SETTING_ALIASES.get(custom_llm_provider, custom_llm_provider)
-            if custom_llm_provider
-            else self._resolve_request_provider(routed_model)
-        )
-        deployment_id = (
-            configured_deployment_id
-            if request_provider == "azure" and not routed_model.startswith("azure_text/")
-            else None
-        )
+        request_provider = self._resolve_configured_request_provider(routed_model, custom_llm_provider)
+        self._check_bedrock_guardrail_route(bedrock_guardrail_config, completion_model, request_provider)
+        deployment_id = self._request_deployment_id(routed_model, request_provider, configured_deployment_id)
         if img_path:
-            try:
-                # Finish external image I/O before validating mutable credential fallbacks.
-                r = await asyncio.to_thread(
-                    requests.head,
-                    img_path,
-                    allow_redirects=True,
-                    timeout=_IMAGE_HEAD_TIMEOUT_SECONDS,
-                )
-                if r.status_code == 404:
-                    error_msg = "The image link is not [alive](img_path).\nPlease repost the original image as a comment, and send the question again with 'quote reply' (see [instructions](https://docs.pr-agent.ai/tools/ask/#ask-on-images))."
-                    get_logger().error(error_msg)
-                    return f"{error_msg}", "error"
-            except Exception as e:
-                get_logger().error(f"Error fetching image: {img_path}", e)
-                return f"Error fetching image: {img_path}", "error"
+            # Finish external image I/O before validating mutable credential fallbacks.
+            image_error = await self._image_url_error(img_path)
+            if image_error is not None:
+                get_logger().error(image_error)
+                return image_error, "error"
 
         _aws_imds = self._should_use_aws_imds(request_provider)
-        async with self._snapshot_aws_request_credentials(_aws_imds) as (
+        stream_cleanup = [] if _aws_imds else None
+        fallback_kwargs = None
+        async with self._snapshot_aws_request_credentials(_aws_imds, stream_cleanup=stream_cleanup) as (
             aws_request_credentials,
             aws_can_fallback,
         ):
@@ -2403,6 +3301,12 @@ class LiteLLMAIHandler(BaseAiHandler):
                 # prefixes must remain intact in multi-provider configurations.
                 model = completion_model
                 openrouter_model = self._canonical_openrouter_model(model, request_provider)
+                family_model = openrouter_model.rsplit(":", 1)[0] if openrouter_model else model
+                capability_model = (
+                    family_model
+                    if openrouter_model and openrouter_model.endswith((":nitro", ":floor"))
+                    else openrouter_model or model
+                )
                 normalized_system, user = self.normalize_request_prompts(model, system, user)
                 if normalized_system != system:
                     get_logger().warning(
@@ -2414,6 +3318,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                     user,
                     image_path=img_path,
                 )
+                self._split_system_prompt_for_skills_cache(messages, model, cache_control_injection_points)
 
                 thinking_kwargs_gpt5 = None
                 openrouter_reasoning_effort = None
@@ -2422,35 +3327,50 @@ class LiteLLMAIHandler(BaseAiHandler):
                 # and Azure mode auto-prepends "azure/", which together can produce stacked prefixes
                 # like "azure/openai/gpt-5...". Without normalization the GPT-5 path is skipped and
                 # litellm rejects the request with UnsupportedParamsError for temperature=0.2.
-                is_gpt6_astra = self._is_gpt6_astra_model(model)
-                is_gpt5_model = self._is_gpt5_model(openrouter_model or model)
-                if is_gpt5_model or is_gpt6_astra:
-                    # Use configured reasoning_effort or default to MEDIUM
-                    config_effort = self._default_reasoning_effort
-                    try:
-                        ReasoningEffort(config_effort)
-                        effort = config_effort
-                    except (ValueError, TypeError):
-                        effort = ReasoningEffort.MEDIUM.value
-                        if config_effort is not None:
-                            get_logger().warning(
-                                f"Invalid reasoning_effort '{config_effort}' in config. "
-                                f"Using default '{effort}'. Valid values: {[e.value for e in ReasoningEffort]}"
-                            )
+                gpt6_model = self._gpt6_model_name(family_model.removeprefix("openrouter/"))
+                preserved_gpt6_alias = (
+                    bool(openrouter_model) and family_model.endswith("_thinking")
+                    and gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS
+                )
+                bridge_model = gpt6_model or family_model.rsplit("/", 1)[-1].removesuffix("_thinking")
+                terra_gateway_route = self._is_custom_terra_gateway(family_model, custom_llm_provider)
+                non_native_gpt6_model = (
+                    (request_provider not in ("openai", "azure", "azure_ai", "openrouter")
+                     or custom_llm_provider in ("azure_text", "text-completion-openai")
+                     or family_model.startswith(("azure_text/", "text-completion-openai/"))
+                     or terra_gateway_route)
+                    and bridge_model in GPT6_PROVIDER_BRIDGE_MODELS
+                )
+                if non_native_gpt6_model or preserved_gpt6_alias:
+                    gpt6_model = None
+                is_gpt6_model = gpt6_model is not None
+                is_gpt5_model = self._is_gpt5_model(family_model)
+                if is_gpt5_model or is_gpt6_model:
+                    # Use configured reasoning_effort or default to MEDIUM.
+                    effort = self._validate_reasoning_effort(self._default_reasoning_effort)
+                    lookup_model = _strip_openai_azure_prefixes(
+                        family_model.removeprefix("openrouter/")
+                    ).removesuffix("_thinking")
 
-                    if is_gpt6_astra and effort in (ReasoningEffort.NONE.value, ReasoningEffort.MINIMAL.value):
-                        get_logger().info(f"GPT-6 Astra does not support reasoning_effort='{effort}'; using 'low'")
+                    if is_gpt6_model and (
+                        effort == ReasoningEffort.MINIMAL.value
+                        or (gpt6_model in GPT6_MODELS_WITHOUT_NONE_EFFORT and effort == ReasoningEffort.NONE.value)
+                    ):
+                        get_logger().info(
+                            f"{gpt6_model} does not support reasoning_effort='{effort}'; using 'low'"
+                        )
                         effort = ReasoningEffort.LOW.value
-                    elif not is_gpt6_astra and effort == ReasoningEffort.MAX.value:
+                    elif gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS and request_provider in ("azure", "azure_ai") and (
+                        effort == ReasoningEffort.MAX.value
+                    ):
+                        get_logger().info(f"{gpt6_model} on Azure Chat Completions uses 'xhigh' instead of 'max'")
+                        effort = ReasoningEffort.XHIGH.value
+                    elif not is_gpt6_model and effort == ReasoningEffort.MAX.value:
                         # 'max' is this project's own alias for "the most reasoning available",
                         # already translated on the Grok and OpenRouter paths. GPT-5.2 and later
                         # name that level 'xhigh'; litellm reports supports_xhigh_reasoning_effort
                         # false for gpt-5 and gpt-5.1, so those are clamped to 'high' instead.
-                        # GPT-6 Astra accepts 'max' natively and is left untouched.
-                        lookup_model = model
-                        while lookup_model.startswith(("openai/", "azure/")):
-                            lookup_model = lookup_model.removeprefix("openai/").removeprefix("azure/")
-                        lookup_model = lookup_model.removesuffix("_thinking")
+                        # Supported GPT-6 models accept 'max' natively and are handled above.
                         try:
                             supports_xhigh = litellm.get_model_info(lookup_model).get(
                                 "supports_xhigh_reasoning_effort"
@@ -2473,18 +3393,47 @@ class LiteLLMAIHandler(BaseAiHandler):
                                 "GPT-5 models name their top reasoning level 'xhigh'; "
                                 "using 'xhigh' for reasoning_effort='max'"
                             )
+                    elif not is_gpt6_model and effort == ReasoningEffort.MINIMAL.value:
+                        # From LiteLLM 1.102.0 the bundled model map marks 'minimal' unsupported
+                        # for gpt-5.1, gpt-5.2, gpt-5.4 and newer base models (bare gpt-5 still
+                        # takes it), and litellm raises UnsupportedParamsError for that value. Clamp
+                        # to 'low' only when the metadata says so; unknown models keep 'minimal'.
+                        # GPT-6 Astra is clamped to 'low' in the first branch.
+                        try:
+                            supports_minimal = litellm.get_model_info(lookup_model).get(
+                                "supports_minimal_reasoning_effort"
+                            )
+                        except Exception:
+                            get_logger().debug(
+                                f"litellm.get_model_info could not resolve model '{lookup_model}'"
+                            )
+                            supports_minimal = None
+                        if supports_minimal is False:
+                            effort = ReasoningEffort.LOW.value
+                            get_logger().info(
+                                f"{lookup_model} does not support reasoning_effort='minimal'; "
+                                "using 'low'"
+                            )
 
                     if openrouter_model:
                         openrouter_reasoning_effort = effort
+                    elif (
+                        (gpt6_model in GPT6_XHIGH_EXTRA_BODY_MODELS and effort == ReasoningEffort.XHIGH.value)
+                        or (gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS
+                            and request_provider in ("azure", "azure_ai")
+                            and effort == ReasoningEffort.NONE.value)
+                    ):
+                        # LiteLLM's bundled fallback map lacks these models and rejects xhigh/azure-none.
+                        thinking_kwargs_gpt5 = {"extra_body": {"reasoning_effort": effort}}
                     else:
                         thinking_kwargs_gpt5 = {
                             "reasoning_effort": effort,
                             "allowed_openai_params": ["reasoning_effort"],
                         }
-                    model_family = "GPT-6 Astra" if is_gpt6_astra else "GPT-5"
+                    model_family = "GPT-6" if is_gpt6_model else "GPT-5"
                     get_logger().info(f"Using reasoning_effort='{effort}' for {model_family} model")
                 # Currently, some models do not support a separate system and user prompts
-                if self._uses_user_message_only(model) or get_settings().config.custom_reasoning_model:
+                if self._uses_user_message_only(model) or self._custom_reasoning_model():
                     user = f"{system}\n\n\n{user}"
                     system = ""
                     get_logger().info(f"Using model {model}, combining system and user prompts")
@@ -2500,24 +3449,45 @@ class LiteLLMAIHandler(BaseAiHandler):
                     kwargs["deployment_id"] = deployment_id
                 kwargs.update(provider_request_params)
 
-                # Caps the completion client's own per-call retries, which otherwise
-                # multiply this handler's retry attempts. Parsed before the request
-                # try/except (see _configured_client_retries).
-                if client_retries is not None:
-                    kwargs["num_retries"] = client_retries
-                    kwargs["max_retries"] = client_retries
+                # The completion client's own retries (LiteLLM's and the OpenAI SDK's) would multiply
+                # this handler's attempts, so they are always off; config.num_retries applies here.
+                kwargs["num_retries"] = 0
+                kwargs["max_retries"] = 0
 
-                # Add temperature only if model supports it
-                if model not in self.no_support_temperature_models and not get_settings().config.custom_reasoning_model:
+                # Add temperature only if the model supports it. Support comes from
+                # litellm's parameter metadata (probed over suffix forms, mirroring the
+                # reasoning_effort gate) and config.no_temperature_models as the operator
+                # override for endpoints litellm does not know or providers that reject
+                # temperature despite the metadata. Adaptive-thinking Claude models
+                # (Opus 4.7/4.8, Opus/Sonnet/Fable 5.x and Haiku 5.5) never receive it, matching the
+                # sampling-parameter removal of _configure_claude_adaptive_thinking.
+                # OpenRouter :nitro/:floor routing shortcuts are ignored for temperature
+                # capability checks; model retains the routed id for the actual request.
+                # The probe receives the api-key-guard-resolved provider so it skips the
+                # probe's own bare-model resolution; the api key snapshot itself is
+                # untouched (see the guard tests).
+                if (
+                    not self._custom_reasoning_model()
+                    and not any(
+                        candidate == no_temp_model or candidate.endswith("/" + no_temp_model)
+                        for candidate in (model, capability_model)
+                        for no_temp_model in self.no_temperature_models
+                    )
+                    and not self._model_uses_adaptive_thinking(model)
+                    and self._litellm_supports_temperature(
+                        capability_model,
+                        request_provider or custom_llm_provider or None,
+                    )
+                ):
                     # get_logger().info(f"Adding temperature with value {temperature} to model {model}.")
                     kwargs["temperature"] = temperature
 
                 if thinking_kwargs_gpt5:
                     kwargs.update(thinking_kwargs_gpt5)
-                if is_gpt5_model or is_gpt6_astra:
+                if is_gpt5_model or is_gpt6_model:
                     kwargs.pop('temperature', None)
 
-                reasoning_model = openrouter_model.rsplit(":", 1)[0] if openrouter_model else model
+                reasoning_model = openrouter_model if preserved_gpt6_alias else family_model
                 # Add reasoning_effort if the model supports it. Support comes from
                 # litellm's bundled model metadata (probed over suffix forms so bare,
                 # provider-prefixed, and OpenRouter :nitro/:floor variants all resolve),
@@ -2526,16 +3496,67 @@ class LiteLLMAIHandler(BaseAiHandler):
                 # config.additional_reasoning_effort_models as the operator escape hatch
                 # for endpoints litellm does not know. Claude models are excluded because
                 # their reasoning is driven by the dedicated
-                # enable_claude_extended/adaptive_thinking settings. Skip GPT-5/GPT-6
-                # Astra here so a config-registered model cannot overwrite the
+                # enable_claude_extended/adaptive_thinking settings. Skip supported GPT-5/GPT-6
+                # models here so a config-registered model cannot overwrite the
                 # reasoning_effort normalization of its dedicated branch.
-                if not (is_gpt5_model or is_gpt6_astra) and (
+                reasoning_aliases = (
+                    (reasoning_model, reasoning_model.removesuffix("_thinking"))
+                    if non_native_gpt6_model and not preserved_gpt6_alias else (reasoning_model,)
+                )
+                terra_reasoning_support = None
+                if non_native_gpt6_model and bridge_model == "gpt-6.1-terra":
+                    legacy_completion_route = (
+                        request_provider in ("azure_text", "text-completion-openai")
+                        or custom_llm_provider in ("azure_text", "text-completion-openai")
+                        or (not custom_llm_provider and family_model.startswith((
+                            "azure_text/", "text-completion-openai/",
+                        )))
+                    )
+                    if legacy_completion_route:
+                        terra_reasoning_support = False
+                    else:
+                        routed_alias = (reasoning_model.rsplit(":", 1)[0]
+                                        if reasoning_model.endswith(GPT6_OPENROUTER_ROUTING_SUFFIXES)
+                                        else reasoning_model)
+                        alias_provider = custom_llm_provider or request_provider
+                        provider_alias = (
+                            routed_alias if not alias_provider or routed_alias.startswith(f"{alias_provider}/")
+                            else f"{alias_provider}/{routed_alias}"
+                        )
+                        aliases = (reasoning_model, routed_alias, provider_alias)
+                        if alias_provider and not reasoning_model.startswith(f"{alias_provider}/"):
+                            aliases = (provider_alias, *aliases)
+                        terra_reasoning_support = False
+                        for alias in dict.fromkeys(aliases):
+                            # A gateway's capabilities cannot be inferred from native Terra metadata.
+                            if alias in (
+                                "gpt-6.1-terra", "openai/gpt-6.1-terra", "azure/gpt-6.1-terra",
+                                "azure_ai/gpt-6.1-terra", "openrouter/gpt-6.1-terra",
+                                "openrouter/openai/gpt-6.1-terra",
+                            ):
+                                continue
+                            entry = litellm.model_cost.get(alias)
+                            if isinstance(entry, dict) and "supports_reasoning" in entry:
+                                terra_reasoning_support = entry["supports_reasoning"] is True
+                                break
+                if not (is_gpt5_model or is_gpt6_model) and (
                     self._grok_reasoning_levels_for(reasoning_model) is not None
-                    or not self._is_claude_family_model(reasoning_model)
-                    and self._litellm_supports_reasoning(reasoning_model)
+                    or not (non_native_gpt6_model and bridge_model in GPT6_SOL_TIER_MODELS)
+                    and (not preserved_gpt6_alias or terra_reasoning_support is True)
+                    and not self._is_claude_family_model(reasoning_model)
+                    and (
+                        (
+                            self._litellm_supports_reasoning(reasoning_model)
+                            or (
+                                bool(openrouter_model)
+                                and self._openrouter_gemini_supports_reasoning(reasoning_model)
+                            )
+                        )
+                        if terra_reasoning_support is None else terra_reasoning_support
+                    )
                     or any(
-                        reasoning_model == m or reasoning_model.endswith("/" + m)
-                        for m in self.additional_reasoning_effort_models
+                        candidate == m or candidate.endswith("/" + m)
+                        for candidate in reasoning_aliases for m in self.additional_reasoning_effort_models
                     )
                 ):
                     config_effort = self._default_reasoning_effort
@@ -2549,6 +3570,8 @@ class LiteLLMAIHandler(BaseAiHandler):
                     else:
                         get_logger().info(f"Adding reasoning_effort with value {reasoning_effort} to model {model}.")
                         kwargs["reasoning_effort"] = reasoning_effort
+                        if non_native_gpt6_model and bridge_model == "gpt-6.1-terra":
+                            kwargs.pop("temperature", None)
                         # Whitelist reasoning_effort through allowed_openai_params when
                         # LiteLLM omits it from the params it reports for unknown or
                         # OpenAI-compatible gateway-prefixed model IDs. Merge into any
@@ -2597,13 +3620,23 @@ class LiteLLMAIHandler(BaseAiHandler):
                 # setdefault keeps the extended-thinking limit authoritative.
                 max_output_tokens = self._resolve_output_token_limit(model, openrouter_model)
                 if max_output_tokens > 0:
-                    output_limit_param = "max_completion_tokens" if is_gpt6_astra else "max_tokens"
-                    kwargs.setdefault(output_limit_param, max_output_tokens)
+                    output_limit_provider = (
+                        custom_llm_provider
+                        if custom_llm_provider in ("azure_text", "text-completion-openai")
+                        else request_provider
+                    )
+                    kwargs.setdefault(
+                        "max_tokens" if terra_gateway_route else self._output_token_limit_param(
+                            capability_model, output_limit_provider
+                        ), max_output_tokens
+                    )
 
-                if get_settings().litellm.get("enable_callbacks", False):
+                if _as_bool_setting(
+                    get_settings().litellm.get("enable_callbacks", False), setting_name="LITELLM.ENABLE_CALLBACKS"
+                ):
                     kwargs = self.add_litellm_callbacks(kwargs)
 
-                seed = get_settings().config.get("seed", -1)
+                seed = self._configured_seed()
                 if temperature > 0 and seed >= 0:
                     raise ValueError(f"Seed ({seed}) is not supported with temperature ({temperature}) > 0")
                 elif seed >= 0:
@@ -2622,16 +3655,13 @@ class LiteLLMAIHandler(BaseAiHandler):
                 # specific PR without timestamp correlation (OpenRouter shows it as
                 # "external_user" and includes it in the activity export). Disabled by
                 # default: it shares request-attribution data with the model provider.
-                if get_settings().config.get("add_user_to_requests", False):
+                if _as_bool_setting(
+                    get_settings().config.get("add_user_to_requests", False),
+                    setting_name="CONFIG.ADD_USER_TO_REQUESTS",
+                ):
                     request_user = self._get_request_user_field()
                     if request_user:
-                        try:
-                            supported_params = litellm.get_supported_openai_params(model=model) or []
-                        except Exception:
-                            supported_params = []
-                        if "user" in supported_params:
-                            kwargs["user"] = request_user
-                        elif openrouter_model:
+                        if openrouter_model:
                             # LiteLLM's OpenRouter transformation does not forward the
                             # standard "user" parameter; extra_body reaches the
                             # OpenAI-compatible request body verbatim.
@@ -2639,33 +3669,64 @@ class LiteLLMAIHandler(BaseAiHandler):
                             user_extra_body["user"] = request_user
                             kwargs["extra_body"] = user_extra_body
                         else:
-                            # Providers whose parameter mapping does not accept "user"
-                            # (e.g. gemini, deepseek) would reject the request when
-                            # litellm.drop_params is off: skip the field instead of
-                            # breaking the call.
-                            get_logger().debug(
-                                f"add_user_to_requests: user field unsupported for {model}, skipped")
+                            user_param_provider = (
+                                custom_llm_provider
+                                or self._resolve_request_transport_provider(routed_model)
+                                or request_provider
+                                or None
+                            )
+                            user_param_model = (
+                                model.removeprefix(f"{user_param_provider}/")
+                                if user_param_provider and model.startswith(f"{user_param_provider}/")
+                                else model
+                            )
+                            try:
+                                supported_params = litellm.get_supported_openai_params(
+                                    model=user_param_model,
+                                    custom_llm_provider=user_param_provider,
+                                ) or []
+                            except Exception:
+                                supported_params = []
+                            if "user" in supported_params:
+                                kwargs["user"] = request_user
+                            else:
+                                # Providers whose parameter mapping does not accept "user"
+                                # (e.g. gemini, deepseek) would reject the request when
+                                # litellm.drop_params is off: skip the field instead of
+                                # breaking the call.
+                                get_logger().debug(
+                                    f"add_user_to_requests: user field unsupported for {model}, skipped")
 
                 # Anthropic prompt caching via LiteLLM's cache_control_injection_points. The value
                 # is validated before the try/except (see above) so a malformed config surfaces as
                 # a ValueError instead of being retried. The kwarg is Anthropic-specific (Claude via
-                # the Anthropic API, Bedrock or Vertex), so gate on the model to avoid passing an
-                # unsupported param to other providers when litellm.drop_params is off. setdefault
-                # guards against overwriting a value already merged into kwargs.
+                # the Anthropic API, Bedrock or Vertex), so gate the forwarding on the model to
+                # avoid passing an unsupported param to other providers when litellm.drop_params is
+                # off. The pre-call warning runs for every configured model instead, so an operator
+                # who misconfigures an aliased or non-Anthropic model gets a signal rather than a
+                # silently skipped debug line. setdefault guards against overwriting a value already
+                # merged into kwargs.
                 if cache_control_injection_points:
-                    if isinstance(model, str) and "claude" in model.lower():
+                    if self._is_claude_model(model):
                         kwargs.setdefault("cache_control_injection_points", cache_control_injection_points)
-                    else:
-                        get_logger().debug(
-                            f"cache_control_injection_points configured but not applied: {model} is not an "
-                            "Anthropic (Claude) model")
+                    self._warn_prompt_cache_conditions(
+                        model, system, user, cache_control_injection_points, request_provider=request_provider
+                    )
 
                 # Classic `bedrock/` calls use model_id for Bedrock Runtime inference profiles.
                 # Bedrock Mantle uses Projects, so `bedrock_mantle/` intentionally omits it.
-                bedrock_model_id = getattr(self, "_bedrock_model_id", None)
+                bedrock_model_id = self._bedrock_model_id_for(model)
                 if bedrock_model_id and request_provider == "bedrock":
                     kwargs["model_id"] = bedrock_model_id
                     get_logger().info(f"Using Bedrock custom inference profile: {bedrock_model_id}")
+
+                if bedrock_guardrail_config:
+                    if request_provider == "bedrock":
+                        kwargs["guardrailConfig"] = bedrock_guardrail_config
+                    else:
+                        get_logger().debug(
+                            f"Bedrock guardrail configured but not applied: {model} is not a Bedrock model"
+                        )
 
                 # OpenRouter provider routing, reasoning control and output cap.
                 # Registered reasoning models inherit config.reasoning_effort when
@@ -2677,11 +3738,12 @@ class LiteLLMAIHandler(BaseAiHandler):
                         openrouter_reasoning_effort,
                     )
 
-                get_logger().debug("Prompts", artifact={"system": system, "user": user})
+                if not hide_message_logs:
+                    get_logger().debug("Prompts", artifact={"system": system, "user": user})
 
-                if get_verbosity_level() >= 2:
-                    get_logger().info(f"\nSystem prompt:\n{system}")
-                    get_logger().info(f"\nUser prompt:\n{user}")
+                    if get_verbosity_level() >= 2:
+                        get_logger().info(f"\nSystem prompt:\n{system}")
+                        get_logger().info(f"\nUser prompt:\n{user}")
 
                 # Optional fixed provider override, so a raw hosted model id reaches the
                 # provider unchanged instead of being rewritten by LiteLLM's prefix inference.
@@ -2689,15 +3751,20 @@ class LiteLLMAIHandler(BaseAiHandler):
                     kwargs["custom_llm_provider"] = custom_llm_provider
 
                 # Get completion with automatic streaming detection
-                resp, finish_reason, response_obj = await self._get_completion(**kwargs)
+                resp, finish_reason, response_obj = await self._get_completion(
+                    _stream_cleanup=stream_cleanup, **kwargs,
+                )
 
             except openai.RateLimitError as e:
                 get_logger().error(f"Rate limit error during LLM inference: {e}")
                 raise
             except openai.APIError as e:
-                if aws_can_fallback:
+                if aws_can_fallback and isinstance(
+                    e, (openai.AuthenticationError, openai.PermissionDeniedError),
+                ):
                     if not self._aws_imds_fell_back:
                         self._activate_static_aws_fallback()
+                        get_logger().warning(f"{AWS_PROVIDER_CALL_FALLBACK_MESSAGE}: {type(e).__name__}")
                     fallback_credentials = dict(self._aws_active_creds)
                     request_region = kwargs.get("aws_region_name")
                     for key in AWS_REQUEST_CREDENTIAL_KEYS:
@@ -2710,7 +3777,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                         ))
                     ):
                         kwargs["aws_region_name"] = request_region
-                    resp, finish_reason, response_obj = await self._get_completion(**kwargs)
+                    fallback_kwargs = kwargs
                 else:
                     get_logger().warning(f"Error during LLM inference: {e}")
                     raise
@@ -2722,19 +3789,47 @@ class LiteLLMAIHandler(BaseAiHandler):
                     body=None,
                 ) from e
 
+        if fallback_kwargs is not None:
+            fallback_stream_cleanup = []
+            async with self._snapshot_aws_request_credentials(
+                _aws_imds, stream_cleanup=fallback_stream_cleanup,
+            ):
+                resp, finish_reason, response_obj = await self._get_completion(
+                    _stream_cleanup=fallback_stream_cleanup, **fallback_kwargs,
+                )
+
+        # Bedrock returns a successful response whose content is the guardrail's block message.
+        if bedrock_guardrail_config and request_provider == "bedrock" and finish_reason == "content_filter":
+            raise ValueError(
+                f"Bedrock guardrail {bedrock_guardrail_config['guardrailIdentifier']} "
+                f"(version {bedrock_guardrail_config['guardrailVersion']}) blocked the {user_model} request"
+            )
+
         # Post-response bookkeeping happens outside the Bedrock IMDS lock above: it
         # touches no os.environ credentials, and in IMDS mode the lock serializes
         # every concurrent call, so holding it through logging and cost pricing
         # would make each waiting coroutine pay for them serially.
-        get_logger().debug(f"\nAI response:\n{resp}")
+        if not hide_message_logs:
+            get_logger().debug(f"\nAI response:\n{resp}")
 
-        # log the full response for debugging
-        response_log = self.prepare_logs(response_obj, system, user, resp, finish_reason)
-        get_logger().debug("Full_response", artifact=response_log)
+            # Log the full response only when diagnostic message logging is enabled.
+            response_log = self.prepare_logs(response_obj, system, user, resp, finish_reason)
+            get_logger().debug("Full_response", artifact=response_log)
 
-        # for CLI debugging
-        if get_verbosity_level() >= 2:
-            get_logger().info(f"\nAI response:\n{resp}")
+            # for CLI debugging
+            if get_verbosity_level() >= 2:
+                get_logger().info(f"\nAI response:\n{resp}")
+        elif (
+            context.exists()
+            and context.get("_pr_agent_cli_invocation", False)
+            and get_verbosity_level() >= 2
+            and not _as_bool_setting(
+                get_settings().config.get("publish_output", True), default=True,
+                setting_name="CONFIG.PUBLISH_OUTPUT",
+            )
+        ):
+            # Keep trusted local CLI output separate from diagnostic logging sinks.
+            print(f"\nAI response:\n{resp}")
 
         self._record_completion_metadata(response_obj, model=model, display_model=user_model)
 
@@ -2742,27 +3837,40 @@ class LiteLLMAIHandler(BaseAiHandler):
 
     async def probe_completion(self, model: str, *, max_tokens: int = 10, timeout: int = 10, _completion=None) -> None:
         """Preserve the single-call health probe using request-local credentials."""
+        bedrock_guardrail_config = self._resolve_bedrock_guardrail_config()
         custom_llm_provider = self._custom_llm_provider
         configured_deployment_id = self.deployment_id
         routed_model = self._route_model_for_request(model, custom_llm_provider, configured_deployment_id)
-        request_provider = (
-            PROVIDER_SETTING_ALIASES.get(custom_llm_provider, custom_llm_provider)
-            if custom_llm_provider
-            else self._resolve_request_provider(routed_model)
-        )
-        deployment_id = (
-            configured_deployment_id
-            if request_provider == "azure" and not routed_model.startswith("azure_text/")
-            else None
-        )
-        async with self._snapshot_aws_request_credentials(self._should_use_aws_imds(request_provider)) as (
+        request_provider = self._resolve_configured_request_provider(routed_model, custom_llm_provider)
+        self._check_bedrock_guardrail_route(bedrock_guardrail_config, routed_model, request_provider)
+        deployment_id = self._request_deployment_id(routed_model, request_provider, configured_deployment_id)
+        use_aws_imds = self._should_use_aws_imds(request_provider)
+        stream_cleanup = [] if use_aws_imds else None
+        async with self._snapshot_aws_request_credentials(
+            use_aws_imds, stream_cleanup=stream_cleanup,
+        ) as (
             aws_request_credentials,
             _,
         ):
+            completion_model = self._normalize_gpt5_model_for_request(
+                routed_model, model, custom_llm_provider
+            )
+            capability_model = self._canonical_openrouter_model(completion_model, request_provider) or completion_model
+            if request_provider == "openrouter" and capability_model.endswith((":nitro", ":floor")):
+                capability_model = capability_model.rsplit(":", 1)[0]
+            output_limit_param = (
+                "max_tokens" if self._is_custom_terra_gateway(capability_model, custom_llm_provider)
+                else self._output_token_limit_param(
+                    capability_model,
+                    custom_llm_provider
+                    if custom_llm_provider in ("azure_text", "text-completion-openai")
+                    else request_provider,
+                )
+            )
             kwargs = {
-                "model": self._normalize_gpt5_model_for_request(routed_model, model, custom_llm_provider),
+                "model": completion_model,
                 "messages": [{"role": "system", "content": "Say ping"}],
-                "max_tokens": max_tokens,
+                output_limit_param: max_tokens,
                 "timeout": timeout,
             }
             if deployment_id:
@@ -2776,12 +3884,30 @@ class LiteLLMAIHandler(BaseAiHandler):
             ))
             if custom_llm_provider:
                 kwargs["custom_llm_provider"] = custom_llm_provider
-            if self._bedrock_model_id and request_provider == "bedrock":
-                kwargs["model_id"] = self._bedrock_model_id
+            probe_model_id = self._bedrock_model_id_for(model)
+            if probe_model_id and request_provider == "bedrock":
+                kwargs["model_id"] = probe_model_id
+            if bedrock_guardrail_config and request_provider == "bedrock":
+                kwargs["guardrailConfig"] = bedrock_guardrail_config
+            streaming = self._requires_streaming(kwargs["model"]) or self._force_streaming_for_request(
+                custom_llm_provider, kwargs.get("api_base")
+            )
+            if streaming:
+                kwargs["stream"] = True
+                kwargs["stream_options"] = {"include_usage": True}
             kwargs["model"] = normalize_litellm_model(kwargs["model"], custom_llm_provider)
-            await self._acompletion(_completion=_completion, **kwargs)
+            response = await self._acompletion(_completion=_completion, **kwargs)
+            if streaming or hasattr(response, "__aiter__"):
+                try:
+                    async for _ in response:
+                        pass
+                finally:
+                    if stream_cleanup is None:
+                        await _close_stream(response)
+                    else:
+                        stream_cleanup.append(response)
 
-    async def _get_completion(self, **kwargs):
+    async def _get_completion(self, *, _stream_cleanup=None, **kwargs):
         """
         Wrapper that automatically handles streaming for required models.
         """
@@ -2806,7 +3932,9 @@ class LiteLLMAIHandler(BaseAiHandler):
             else:
                 get_logger().info(f"Using streaming mode for model {model}")
             response = await self._acompletion(**kwargs)
-            return await _handle_streaming_response(response, model=model)
+            if _stream_cleanup is None:
+                return await _handle_streaming_response(response, model=model)
+            return await _handle_streaming_response(response, model=model, stream_cleanup=_stream_cleanup)
         else:
             response = await self._acompletion(**kwargs)
             if response is None or len(response["choices"]) == 0:
@@ -2817,12 +3945,20 @@ class LiteLLMAIHandler(BaseAiHandler):
                 )
             content = response["choices"][0]['message']['content']
             finish_reason = response["choices"][0]["finish_reason"]
-            if not content:
+            if not content or (isinstance(content, str) and content.isspace()):
                 get_logger().warning(
                     f"Empty content in model response, finish_reason: {finish_reason}")
+                error_message = f"Empty content in model response (finish_reason: {finish_reason})"
+                error_request = httpx.Request("POST", model)
+                if finish_reason == "length":
+                    raise EmptyTruncatedResponseError(
+                        error_message,
+                        request=error_request,
+                        body=None,
+                    )
                 raise openai.APIError(
-                    f"Empty content in model response (finish_reason: {finish_reason})",
-                    request=httpx.Request("POST", model),
+                    error_message,
+                    request=error_request,
                     body=None,
                 )
             return content, finish_reason, response
@@ -2832,18 +3968,24 @@ class LiteLLMAIHandler(BaseAiHandler):
     ):
         """Call LiteLLM with any provider compatibility context scoped to this task."""
         _completion = _completion or acompletion
+        # Every completion, including health probes and doctor pings, passes here.
+        self._add_request_session_id(kwargs)
+        if getattr(self, "_drop_params", None):
+            kwargs.setdefault("drop_params", self._drop_params)
         custom_llm_provider = str(kwargs.get("custom_llm_provider") or "").strip().lower()
-        provider = (
-            PROVIDER_SETTING_ALIASES.get(custom_llm_provider, custom_llm_provider)
-            if custom_llm_provider
-            else self._resolve_request_provider(kwargs.get("model"))
-        )
+        provider = self._resolve_configured_request_provider(kwargs.get("model"), custom_llm_provider)
         transport = (
-            custom_llm_provider or self._resolve_request_transport_provider(kwargs.get("model")) or provider
+            custom_llm_provider
+            or self._resolve_request_transport_provider(kwargs.get("model"))
+            or provider
         )
         transport_model = kwargs.get("deployment_id") or kwargs.get("model")
         azure_ad_token = kwargs.get("azure_ad_token")
-        oidc_selector = azure_ad_token if isinstance(azure_ad_token, str) and azure_ad_token.startswith("oidc/") else None
+        oidc_selector = (
+            azure_ad_token
+            if isinstance(azure_ad_token, str) and azure_ad_token.startswith("oidc/")
+            else None
+        )
         companion_auth = (
             self._uses_captured_azure_companion_auth(provider)
             and not _is_cloudflare_gateway(kwargs.get("api_base"))

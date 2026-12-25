@@ -1,9 +1,12 @@
 """Unit tests for the agent skills loader."""
+import copy
 import os
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
 from jinja2 import Environment, StrictUndefined
 from starlette_context import request_cycle_context
 
@@ -125,6 +128,11 @@ class TestDiscoverSkills:
         skills = discover_skills([str(tmp_path), "", None])  # type: ignore[list-item]
         assert len(skills) == 1
 
+    def test_string_paths_value_is_scanned_as_one_path(self, tmp_path):
+        _write_skill(tmp_path, "only")
+        skills = discover_skills(str(tmp_path))  # type: ignore[arg-type]
+        assert [s.name for s in skills] == ["only"]
+
 
 class TestFormatSkillsContext:
     def _mk(self, name: str, body: str = "guidance body") -> Skill:
@@ -193,8 +201,42 @@ class TestGetSkillsContext:
         out = get_skills_context()
         assert "Skill: demo" in out
 
+    def test_string_paths_value_is_scanned_as_one_path(self, tmp_path, monkeypatch):
+        _write_skill(tmp_path, "demo", body="check the thing")
+        from pr_agent.config_loader import get_settings
+        get_settings().set("skills", {"enabled": True, "paths": str(tmp_path),
+                                       "max_skills_tokens": 4000})
+        discover_calls = []
+
+        def fake_discover(paths):
+            discover_calls.append(list(paths))
+            return []
+
+        monkeypatch.setattr(skills_loader, "discover_skills", fake_discover)
+        get_skills_context()
+        assert discover_calls == [[str(tmp_path)]]
+
+    def test_string_paths_value_does_not_scan_the_filesystem_root(self, tmp_path, monkeypatch):
+        _write_skill(tmp_path, "demo", body="check the thing")
+        from pr_agent.config_loader import get_settings
+        get_settings().set("skills", {"enabled": True, "paths": str(tmp_path),
+                                       "max_skills_tokens": 4000})
+        visited = []
+        real_walk = os.walk
+
+        def tracking_walk(top, *args, **kwargs):
+            visited.append(top)
+            return real_walk(top, *args, **kwargs)
+
+        monkeypatch.setattr(skills_loader.os, "walk", tracking_walk)
+        out = get_skills_context()
+        assert "Skill: demo" in out
+        assert str(tmp_path) in visited
+        assert all(root.startswith(str(tmp_path)) for root in visited)
+
     def test_request_cache_respects_effective_settings_changes(self, monkeypatch):
         settings = SimpleNamespace(
+            config=SimpleNamespace(model="gpt-4o"),
             skills=SimpleNamespace(
                 enabled=True,
                 paths=["/host/skills"],
@@ -239,12 +281,36 @@ class TestGetSkillsContext:
             ["/other/skills"],
         ]
 
+    @pytest.mark.parametrize("models", [("gpt-4", "gpt-4o"), ("gpt-4o", "gpt-4")])
+    def test_request_cache_respects_model_changes(self, tmp_path, models):
+        from pr_agent.config_loader import get_settings
+
+        _write_skill(tmp_path, "demo", body="漢字🙂🚀 résumé café " * 100)
+        settings = copy.deepcopy(get_settings())
+        settings.set("skills", {"enabled": True, "paths": [str(tmp_path)], "max_skills_tokens": 120})
+        skills = discover_skills([str(tmp_path)])
+        rendered = []
+
+        with request_cycle_context({"settings": settings}):
+            with patch.object(skills_loader, "discover_skills", wraps=discover_skills) as discovery:
+                for call_count, model in enumerate(models, start=1):
+                    settings.set("config.model", model)
+                    expected = format_skills_context(skills, 120)
+                    actual = get_skills_context()
+                    assert actual == expected
+                    assert get_skills_context() == actual
+                    assert discovery.call_count == call_count
+                    rendered.append(actual)
+
+        assert rendered[0] != rendered[1]
+
     def test_request_cache_respects_expanded_path_changes(self, tmp_path, monkeypatch):
         first_dir = tmp_path / "first"
         second_dir = tmp_path / "second"
         _write_skill(first_dir, "first-skill")
         _write_skill(second_dir, "second-skill")
         settings = SimpleNamespace(
+            config=SimpleNamespace(model="gpt-4o"),
             skills=SimpleNamespace(
                 enabled=True,
                 paths=["$SKILLS_TEST_DIR"],

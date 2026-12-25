@@ -7,8 +7,18 @@ from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.utils import get_optional_params
 
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
-from pr_agent.algo import token_budget
+from pr_agent.algo import (
+    GPT6_MODELS,
+    GPT6_MODELS_WITHOUT_NONE_EFFORT,
+    GPT6_PROVIDER_BRIDGE_MODELS,
+    GPT6_SOL_TIER_MODELS,
+    GPT6_XHIGH_EXTRA_BODY_MODELS,
+    token_budget,
+)
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.utils import ReasoningEffort
+
+ACOMPLETION_PATCH_TARGET = 'pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion'
 
 
 def create_mock_settings(reasoning_effort_value):
@@ -52,15 +62,11 @@ def mock_logger():
 def _pin_reasoning_support_metadata(monkeypatch):
     """Pin the reasoning-support metadata this suite keys off.
 
-    CI runs litellm 1.99.0 and 1.101.0 in parallel and their bundled cost maps
-    differ, so the regression matrix forces the entries the reasoning_effort gate
-    consults in ``litellm.model_cost``: bare o3/o4/Gemini-2.5 ids register
-    directly and claude-sonnet-4-5 / claude-haiku-4-5 report True while the
-    handler's claude-family check still keeps them out of the reasoning_effort
-    path. The six Grok ids are not pinned here: the gate recognizes them through
-    the GROK_REASONING_EFFORT_LEVELS registry, so their coverage does not depend
-    on the bundled map (xai/grok-build-latest is absent from the 1.99.0 map).
-    All other bundled entries stay untouched.
+    Keep reasoning-effort cases independent of LiteLLM's bundled cost map.
+    Bare o3/o4/Gemini-2.5 ids and Claude family entries are marked as
+    reasoning-capable; the handler still excludes Claude from the generic
+    reasoning-effort path. Grok uses GROK_REASONING_EFFORT_LEVELS, so this
+    fixture leaves its entries alone. All other bundled entries stay untouched.
     """
     reasoning_models = (
         "o3-mini", "o3-mini-2025-01-31", "o3", "o3-2025-04-16",
@@ -154,7 +160,7 @@ class TestLiteLLMReasoningEffort:
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
         # Mock acompletion to capture kwargs
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -179,7 +185,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("low")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -200,7 +206,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("medium")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -221,7 +227,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("high")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -242,7 +248,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("xhigh")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -297,12 +303,39 @@ class TestLiteLLMReasoningEffort:
         assert lookups == ["gpt-5.2" if "gpt-5.2" in model else "gpt-5.1-codex"]
 
     @pytest.mark.asyncio
+    async def test_gpt5_branch_does_not_apply_the_grok_clamp(self, monkeypatch, mock_logger):
+        """Guard the GPT-5/Astra path from applying the Grok reasoning-effort clamp.
+
+        The model ID satisfies both matchers on purpose; no known shipped ID does. Routing this path
+        through _resolve_reasoning_effort() would cap 'max' at grok-4.5's 'high' instead of
+        converting it to 'xhigh'. Real-model tests cannot reach that overlap, so a later dedup could
+        reintroduce the clamp silently.
+        """
+        model = "gpt-5.2/grok-4.5"
+        grok_levels = LiteLLMAIHandler._grok_reasoning_levels_for(model)
+        assert LiteLLMAIHandler._is_gpt5_model(model)
+        assert grok_levels and "xhigh" not in grok_levels
+        fake_settings = create_mock_settings("max")
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
+        monkeypatch.setattr(litellm, "get_model_info", lambda lookup_model: {})
+        with patch(
+            "pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion",
+            new_callable=AsyncMock,
+        ) as mock_completion:
+            mock_completion.return_value = create_mock_acompletion_response()
+
+            handler = LiteLLMAIHandler()
+            await handler.chat_completion(model=model, system="test system", user="test user")
+
+        assert mock_completion.call_args[1]["reasoning_effort"] == "xhigh"
+
+    @pytest.mark.asyncio
     async def test_gpt5_valid_reasoning_effort_minimal(self, monkeypatch, mock_logger):
         """Test GPT-5 with valid reasoning_effort='minimal' from config."""
         fake_settings = create_mock_settings("minimal")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -317,6 +350,46 @@ class TestLiteLLMReasoningEffort:
             assert "reasoning_effort" in call_kwargs["allowed_openai_params"]
             mock_logger.info.assert_any_call("Using reasoning_effort='minimal' for GPT-5 model")
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "lookup_model", "model_info", "expected_effort"),
+        [
+            ("openai/azure/gpt-5.2_thinking", "gpt-5.2", {"supports_minimal_reasoning_effort": False}, "low"),
+            ("gpt-5.4", "gpt-5.4", {"supports_minimal_reasoning_effort": False}, "low"),
+            ("gpt-5.2", "gpt-5.2", {"supports_minimal_reasoning_effort": True}, "minimal"),
+            ("gpt-5.2", "gpt-5.2", {}, "minimal"),
+            ("gpt-5.2", "gpt-5.2", LookupError("unavailable"), "minimal"),
+        ],
+    )
+    async def test_gpt5_reasoning_effort_minimal_uses_minimal_metadata(
+        self, monkeypatch, mock_logger, model, lookup_model, model_info, expected_effort,
+    ):
+        """Clamp minimal to low when the model map rejects it, else keep it."""
+        fake_settings = create_mock_settings("minimal")
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
+        lookups = []
+
+        def get_model_info(lookup):
+            lookups.append(lookup)
+            if isinstance(model_info, Exception):
+                raise model_info
+            return model_info
+
+        monkeypatch.setattr(litellm, "get_model_info", get_model_info)
+        with patch(
+            "pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion",
+            new_callable=AsyncMock,
+        ) as mock_completion:
+            mock_completion.return_value = create_mock_acompletion_response()
+
+            handler = LiteLLMAIHandler()
+            await handler.chat_completion(model=model, system="test system", user="test user")
+
+        call_kwargs = mock_completion.call_args[1]
+        assert call_kwargs["reasoning_effort"] == expected_effort
+        assert "reasoning_effort" in call_kwargs["allowed_openai_params"]
+        assert lookups == [lookup_model]
+
     # ========== Group 2: Invalid Configuration Tests ==========
 
     @pytest.mark.asyncio
@@ -325,7 +398,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("extreme")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -354,7 +427,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("invalid_value")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -380,7 +453,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings(None)
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -406,7 +479,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings(None)
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -455,7 +528,7 @@ class TestLiteLLMReasoningEffort:
         ]
 
         for model in gpt5_models:
-            with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+            with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
                 mock_completion.return_value = create_mock_acompletion_response()
 
                 handler = LiteLLMAIHandler()
@@ -479,7 +552,7 @@ class TestLiteLLMReasoningEffort:
         non_gpt5_models = ["gpt-4o", "gpt-4-turbo", "claude-3-5-sonnet"]
 
         for model in non_gpt5_models:
-            with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+            with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
                 mock_completion.return_value = create_mock_acompletion_response()
 
                 handler = LiteLLMAIHandler()
@@ -499,7 +572,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("low")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -521,7 +594,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings(None)
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -541,7 +614,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings(None)
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -561,7 +634,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("high")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -584,7 +657,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("low")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -603,7 +676,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings(None)
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -623,7 +696,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings(None)
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -643,7 +716,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("ultra")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -664,7 +737,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("medium")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -689,7 +762,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("high")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -703,7 +776,10 @@ class TestLiteLLMReasoningEffort:
 
             # Should not have reasoning_effort keys
             assert "reasoning_effort" not in call_kwargs
-            assert call_kwargs.get("allowed_openai_params") is None or "reasoning_effort" not in call_kwargs.get("allowed_openai_params", [])
+            assert (
+                call_kwargs.get("allowed_openai_params") is None
+                or "reasoning_effort" not in call_kwargs.get("allowed_openai_params", [])
+            )
 
     # ========== Group 7: Edge Cases ==========
 
@@ -713,7 +789,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -734,7 +810,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings("LOW")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -755,7 +831,7 @@ class TestLiteLLMReasoningEffort:
         fake_settings = create_mock_settings(" low ")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -782,7 +858,7 @@ class TestLiteLLMReasoningEffort:
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
 
         # Test gpt-50 (will match due to startswith logic)
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -800,7 +876,7 @@ class TestLiteLLMReasoningEffort:
         mock_logger.reset_mock()
 
         # Test gpt-5 (should match)
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -960,66 +1036,532 @@ class TestLiteLLMReasoningEffort:
 
 
 class TestLiteLLMReasoningEffortGPT6:
+    @staticmethod
+    def _isolate_env(monkeypatch):
+        for name in ("AWS_USE_IMDS", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+                     "AWS_SESSION_TOKEN", "AWS_REGION_NAME", "OPENAI_API_KEY",
+                     "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENROUTER_API_BASE",
+                     "OPENROUTER_API_KEY", "OR_API_KEY", "AZURE_API_BASE",
+                     "AZURE_OPENAI_ENDPOINT", "AZURE_AI_API_BASE"):
+            monkeypatch.delenv(name, raising=False)
+
+    @pytest.mark.parametrize("provider, effort, in_extra_body", [
+        ("openai", "none", False),
+        ("openai", "xhigh", False),
+        ("openai", "max", False),
+        ("azure", "none", True),
+        ("azure", "xhigh", False),
+    ])
+    def test_litellm_forwards_terra_native_parameters(self, monkeypatch, provider, effort, in_extra_body):
+        """Pin LiteLLM's native parameter forwarding independently of PR-Agent model registration."""
+        monkeypatch.setattr(litellm, "drop_params", False)
+        reasoning = (
+            {"extra_body": {"reasoning_effort": effort}} if in_extra_body
+            else {"reasoning_effort": effort}
+        )
+        params = get_optional_params(
+            model="gpt-6.1-terra", custom_llm_provider=provider, max_completion_tokens=4096, **reasoning,
+        )
+        assert params["max_completion_tokens"] == 4096
+        assert "max_tokens" not in params
+        assert "temperature" not in params
+        assert "max_tokens" not in params.get("extra_body", {})
+        assert "temperature" not in params.get("extra_body", {})
+        if in_extra_body:
+            assert params["extra_body"]["reasoning_effort"] == effort
+            assert "reasoning_effort" not in params
+        else:
+            assert params["reasoning_effort"] == effort
+            assert "reasoning_effort" not in params.get("extra_body", {})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model, provider, exact, base, expected", [
+        ("gpt-6.1-terra", "openai_like", None, False, None),
+        ("gpt-6.1-terra_thinking", "", None, True, "effort"),
+        ("openai_like/gpt-6.1-terra", "openai_like", False, True, None),
+        ("openai_like/gpt-6.1-terra_thinking", "openai_like", None, True, None),
+        ("openai_like/gpt-6.1-terra_thinking", "openai_like", False, True, None),
+        ("openai_like/gpt-6.1-terra_thinking", "openai_like", True, False, "effort"),
+        ("openrouter/openai/gpt-6.1-terra_thinking:nitro", "openrouter", None, True, "body"),
+        ("openrouter/openai/gpt-6.1-terra_thinking:floor", "openrouter", False, True, None),
+        ("openrouter/openai/gpt-6.1-terra_thinking:floor", "openrouter", True, False, "body"),
+    ])
+    async def test_gpt61_terra_custom_reasoning_uses_exact_metadata(
+        self, monkeypatch, model, provider, exact, base, expected,
+    ):
+        settings = create_mock_settings("medium")
+        monkeypatch.setattr(settings.litellm, "custom_llm_provider", provider, raising=False)
+        if provider == "openrouter":
+            settings.get = lambda key, default=None: {
+                "OPENROUTER.API_BASE": "https://gateway.example.com/v1", "OPENROUTER.KEY": "router-key",
+            }.get(key, default)
+        elif not provider:
+            settings.get = lambda key, default=None: (
+                "https://gateway.example.com/v1" if key == "OPENAI.API_BASE" else default
+            )
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
+        monkeypatch.setitem(litellm.model_cost, "gpt-6.1-terra", {"supports_reasoning": True})
+        if provider == "openrouter":
+            base_alias = model.rsplit(":", 1)[0]
+        elif not provider:
+            base_alias = "openai/gpt-6.1-terra_thinking"
+        else:
+            base_alias = "openai_like/gpt-6.1-terra"
+        monkeypatch.setitem(litellm.model_cost, base_alias, {"supports_reasoning": base})
+        if exact is None:
+            if model != "gpt-6.1-terra":
+                monkeypatch.delitem(litellm.model_cost, model, raising=False)
+        else:
+            monkeypatch.setitem(litellm.model_cost, model, {"supports_reasoning": exact})
+        self._isolate_env(monkeypatch)
+
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            await LiteLLMAIHandler().chat_completion(model=model, system="system", user="user")
+
+        kwargs = completion.call_args.kwargs
+        assert kwargs["model"] == model
+        assert kwargs.get("reasoning_effort") == ("medium" if expected == "effort" else None)
+        assert (kwargs.get("extra_body") or {}).get("reasoning") == (
+            {"effort": "medium"} if expected == "body" else None
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("deployment_support, generic_support, unqualified_entry", [
+        (False, True, None),
+        (True, False, None),
+        (True, False, {"input_cost_per_token": 0.0}),
+        (False, True, {"supports_reasoning": True}),
+        (True, False, {"supports_reasoning": False}),
+    ])
+    async def test_gpt61_terra_gateway_uses_deployment_metadata(
+        self, monkeypatch, deployment_support, generic_support, unqualified_entry,
+    ):
+        settings = create_mock_settings("medium")
+        monkeypatch.setattr(settings.litellm, "custom_llm_provider", "openai_like", raising=False)
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
+        model = "team-a/gpt-6.1-terra_thinking"
+        if unqualified_entry is None:
+            monkeypatch.delitem(litellm.model_cost, model, raising=False)
+        else:
+            monkeypatch.setitem(litellm.model_cost, model, unqualified_entry)
+        monkeypatch.setitem(litellm.model_cost, f"openai_like/{model}", {
+            "supports_reasoning": deployment_support,
+        })
+        monkeypatch.setitem(litellm.model_cost, "openai_like/gpt-6.1-terra_thinking", {
+            "supports_reasoning": generic_support,
+        })
+        self._isolate_env(monkeypatch)
+
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            await LiteLLMAIHandler().chat_completion(model=model, system="system", user="user")
+
+        assert completion.call_args.kwargs.get("reasoning_effort") == (
+            "medium" if deployment_support else None
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", [
+        "gpt-6.1-terra_thinking", "openai/gpt-6.1-terra_thinking",
+        "aiohttp_openai/gpt-6.1-terra_thinking",
+    ])
+    async def test_gpt61_terra_custom_openai_gateway_preserves_alias_and_parameters(self, monkeypatch, model):
+        settings = create_mock_settings("medium")
+        settings.get = lambda key, default=None: (
+            "https://gateway.example.com/v1" if key == "OPENAI.API_BASE" else default
+        )
+        settings.config.get = lambda key, default=None: 4096 if key == "max_output_tokens" else default
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
+        self._isolate_env(monkeypatch)
+
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            await LiteLLMAIHandler().chat_completion(model=model, system="system", user="user")
+
+        kwargs = completion.call_args.kwargs
+        assert kwargs["model"] == model
+        assert kwargs["max_tokens"] == 4096
+        assert "max_completion_tokens" not in kwargs
+        assert "reasoning_effort" not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_gpt61_terra_uses_captured_gateway_after_settings_change(self, monkeypatch):
+        gateway = create_mock_settings("medium")
+        gateway.config.custom_model_max_tokens = 16000
+        gateway.get = lambda key, default=None: (
+            "https://gateway.example.com/v1" if key == "OPENAI.API_BASE" else default
+        )
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: gateway)
+        self._isolate_env(monkeypatch)
+        handler = LiteLLMAIHandler()
+
+        native = create_mock_settings("medium")
+        native.config.custom_model_max_tokens = 16000
+        native.config.max_model_tokens = 0
+        native.get = lambda key, default=None: (
+            "https://api.openai.com/v1" if key == "OPENAI.API_BASE" else default
+        )
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: native)
+        monkeypatch.setattr(token_budget, "get_settings", lambda: native)
+        assert handler.get_model_token_limits("gpt-6.1-terra", ignore_max_model_tokens=True) == (16000, None)
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            await handler.chat_completion(model="gpt-6.1-terra_thinking", system="system", user="user")
+
+        kwargs = completion.call_args.kwargs
+        assert kwargs["api_base"] == "https://gateway.example.com/v1"
+        assert kwargs["model"] == "gpt-6.1-terra_thinking"
+        assert "max_completion_tokens" not in kwargs
+        assert "reasoning_effort" not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_gpt61_terra_native_default_survives_late_gateway_setting(self, monkeypatch):
+        native = create_mock_settings("medium")
+        native.config.custom_model_max_tokens = 0
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: native)
+        self._isolate_env(monkeypatch)
+        handler = LiteLLMAIHandler()
+
+        gateway = create_mock_settings("medium")
+        gateway.config.custom_model_max_tokens = 16000
+        gateway.get = lambda key, default=None: (
+            "https://gateway.example.com/v1" if key == "OPENAI.API_BASE" else default
+        )
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: gateway)
+        monkeypatch.setattr(token_budget, "get_settings", lambda: gateway)
+        assert handler.get_model_token_limits("gpt-6.1-terra", ignore_max_model_tokens=True) == (
+            1050000, 922000,
+        )
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            await handler.chat_completion(model="gpt-6.1-terra_thinking", system="system", user="user")
+
+        kwargs = completion.call_args.kwargs
+        assert kwargs["api_base"] == "https://api.openai.com/v1"
+        assert kwargs["model"] == "openai/gpt-6.1-terra"
+        assert kwargs["reasoning_effort"] == "medium"
+
+    @pytest.mark.asyncio
+    async def test_gpt61_terra_openrouter_uses_captured_openai_gateway_fallback(self, monkeypatch):
+        gateway = create_mock_settings("medium")
+        gateway.config.custom_model_max_tokens = 16000
+        monkeypatch.setattr(gateway.litellm, "custom_llm_provider", "openrouter", raising=False)
+        gateway.get = lambda key, default=None: {
+            "OPENAI.API_BASE": "https://gateway.example.com/v1",
+            "OPENAI.KEY": "gateway-key",
+        }.get(key, default)
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: gateway)
+        self._isolate_env(monkeypatch)
+        handler = LiteLLMAIHandler()
+
+        native = create_mock_settings("medium")
+        native.config.custom_model_max_tokens = 16000
+        native.get = lambda key, default=None: {
+            "OPENAI.API_BASE": "https://api.openai.com/v1",
+            "OPENAI.KEY": "native-key",
+        }.get(key, default)
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: native)
+        monkeypatch.setattr(token_budget, "get_settings", lambda: native)
+        model = "openrouter/openai/gpt-6.1-terra_thinking"
+        assert handler.get_model_token_limits(model, ignore_max_model_tokens=True) == (16000, None)
+
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            await handler.chat_completion(model=model, system="system", user="user")
+        assert completion.call_args.kwargs["api_base"] == "https://gateway.example.com/v1"
+        assert completion.call_args.kwargs["model"] == model
+
+    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize("provider", ["openai", "azure"])
     @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
-    def test_litellm_forwards_astra_reasoning(self, monkeypatch, provider, effort):
+    def test_litellm_forwards_gpt6_reasoning(self, monkeypatch, model, provider, effort):
         monkeypatch.setattr(litellm, "drop_params", False)
-        params = get_optional_params(
-            model="gpt-6-astra",
-            custom_llm_provider=provider,
-            reasoning_effort=effort,
-            allowed_openai_params=["reasoning_effort"],
-            max_completion_tokens=4096,
+        use_extra_body = model in GPT6_XHIGH_EXTRA_BODY_MODELS and (
+            effort == "xhigh" or (provider == "azure" and effort == "none")
         )
-        assert params["reasoning_effort"] == effort
+        request_params = (
+            {"extra_body": {"reasoning_effort": effort}}
+            if use_extra_body
+            else {"reasoning_effort": effort, "allowed_openai_params": ["reasoning_effort"]}
+        )
+        params = get_optional_params(
+            model=model, custom_llm_provider=provider, max_completion_tokens=4096, **request_params
+        )
+        if "extra_body" in request_params:
+            assert "reasoning_effort" not in params
+            assert params["extra_body"]["reasoning_effort"] == effort
+        else:
+            assert params["reasoning_effort"] == effort
         assert params["max_completion_tokens"] == 4096
         assert "max_tokens" not in params
         assert "temperature" not in params
 
+    # GPT-6.1 Sol is excluded: its model page lists no "none" effort, so PR-Agent clamps a
+    # configured "none" to "low" before building the request. See
+    # test_gpt6_reasoning_effort and test_gpt6_none_effort_is_clamped_for_models_without_it.
+    @pytest.mark.parametrize(
+        "model", [m for m in GPT6_MODELS if m not in GPT6_MODELS_WITHOUT_NONE_EFFORT]
+    )
+    @pytest.mark.parametrize("provider", ["openai", "azure"])
+    def test_litellm_forwards_gpt6_none_reasoning(self, monkeypatch, model, provider):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        request_params = (
+            {"extra_body": {"reasoning_effort": "none"}}
+            if provider == "azure"
+            else {"reasoning_effort": "none", "allowed_openai_params": ["reasoning_effort"]}
+        )
+        params = get_optional_params(model=model, custom_llm_provider=provider, **request_params)
+        if provider == "azure":
+            assert "reasoning_effort" not in params
+            assert params["extra_body"]["reasoning_effort"] == "none"
+        else:
+            assert params["reasoning_effort"] == "none"
+        assert "temperature" not in params
+
+    @pytest.mark.parametrize(("model", "none_expected"), [
+        ("gpt-6-astra", "low"),
+        ("gpt-6.3-astra", "low"),
+        ("gpt-6-sol", "none"),
+        ("gpt-6-luna", "none"),
+        ("gpt-6.1-sol", "low"),
+        ("gpt-6.1-terra", "none"),
+    ])
+    @pytest.mark.parametrize(("effort", "expected"), [
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "max"),
+        ("none", None),
+        ("minimal", "low"),
+        (None, "medium"),
+        ("invalid", "medium"),
+    ])
+    @pytest.mark.asyncio
+    async def test_gpt6_reasoning_effort(self, monkeypatch, model, none_expected, effort, expected):
+        fake_settings = create_mock_settings(effort)
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
+        self._isolate_env(monkeypatch)
+
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            result = await LiteLLMAIHandler().chat_completion(
+                model=model, system="system", user="user",
+            )
+
+        kwargs = completion.call_args.kwargs
+        expected = none_expected if effort == "none" else expected
+        assert kwargs["model"] == "openai/" + model
+        if model in GPT6_XHIGH_EXTRA_BODY_MODELS and expected == "xhigh":
+            assert "reasoning_effort" not in kwargs
+            assert kwargs["extra_body"]["reasoning_effort"] == "xhigh"
+        else:
+            assert kwargs["reasoning_effort"] == expected
+            assert kwargs["allowed_openai_params"] == ["reasoning_effort"]
+        assert "temperature" not in kwargs
+        assert kwargs["messages"] == [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "user"},
+        ]
+        assert result == ("test", "stop")
+
+    @pytest.mark.parametrize("model", (*GPT6_SOL_TIER_MODELS, "gpt-6.1-terra", "gpt-6.3-astra"))
+    @pytest.mark.parametrize("effort", ["none", "xhigh", "max"])
+    @pytest.mark.asyncio
+    async def test_azure_gpt6_reasoning_uses_extra_body_when_litellm_map_is_missing(
+        self, monkeypatch, model, effort
+    ):
+        # A model whose page omits "none" never reaches this branch: the clamp above
+        # rewrites the effort first, so only "xhigh"/"max" use extra_body there. Azure maps
+        # "max" to "xhigh" for the provider-bridge models only; GPT-6.3 Astra keeps "max".
+        expected_effort = "xhigh" if effort == "max" and model in GPT6_PROVIDER_BRIDGE_MODELS else effort
+        if model in GPT6_MODELS_WITHOUT_NONE_EFFORT and effort == "none":
+            expected_effort = ReasoningEffort.LOW.value
+            extra_body_expected = False
+        else:
+            extra_body_expected = effort == "none" or (
+                model in GPT6_XHIGH_EXTRA_BODY_MODELS and expected_effort == "xhigh"
+            )
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: create_mock_settings(effort))
+        self._isolate_env(monkeypatch)
+
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            handler = LiteLLMAIHandler()
+            handler.azure = True
+            await handler.chat_completion(model=model, system="system", user="user")
+
+        kwargs = completion.call_args.kwargs
+        assert kwargs["model"] == "azure/" + model
+        if extra_body_expected:
+            assert "reasoning_effort" not in kwargs
+            assert kwargs["extra_body"]["reasoning_effort"] == expected_effort
+        else:
+            # "none" was clamped before the extra_body decision, so the native
+            # top-level parameter carries the supported "low" level instead.
+            assert kwargs["reasoning_effort"] == expected_effort
+            assert "extra_body" not in kwargs
+        assert "temperature" not in kwargs
+
+    @pytest.mark.parametrize("model", [
+        "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+    ])
     @pytest.mark.parametrize("prefix", ["", "openai/", "azure/", "azure/openai/"])
     @pytest.mark.parametrize("suffix", ["", "_thinking"])
     @pytest.mark.parametrize("azure", [False, True])
-    @pytest.mark.parametrize("effort, expected", [
-        ("low", "low"), ("medium", "medium"), ("high", "high"),
-        ("xhigh", "xhigh"), ("max", "max"), ("none", "low"), ("minimal", "low"),
-        (None, "medium"), ("invalid", "medium"),
-    ])
-    async def test_astra_request(self, monkeypatch, prefix, suffix, azure, effort, expected):
-        fake_settings = create_mock_settings(effort)
+    @pytest.mark.asyncio
+    async def test_gpt6_request_routing(self, monkeypatch, model, prefix, suffix, azure):
+        fake_settings = create_mock_settings("medium")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
-        for name in ("AWS_USE_IMDS", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-                     "AWS_SESSION_TOKEN", "AWS_REGION_NAME", "OPENAI_API_KEY"):
-            monkeypatch.delenv(name, raising=False)
+        self._isolate_env(monkeypatch)
 
         with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
             completion.return_value = create_mock_acompletion_response()
             handler = LiteLLMAIHandler()
             handler.azure = azure
-            result = await handler.chat_completion(
-                model=f"{prefix}gpt-6-astra{suffix}", system="system", user="user",
+            await handler.chat_completion(
+                model=f"{prefix}{model}{suffix}", system="system", user="user",
             )
 
         kwargs = completion.call_args.kwargs
         provider = "azure/" if azure or prefix.startswith("azure/") else "openai/"
-        assert kwargs["model"] == provider + "gpt-6-astra"
-        assert kwargs["reasoning_effort"] == expected
-        assert kwargs["allowed_openai_params"] == ["reasoning_effort"]
+        assert kwargs["model"] == provider + model
+        assert kwargs["reasoning_effort"] == "medium"
         assert "temperature" not in kwargs
-        assert kwargs["messages"] == [{"role": "system", "content": "system"}, {"role": "user", "content": "user"}]
-        assert result == ("test", "stop")
 
-    async def test_astra_output_limit(self, monkeypatch):
+    @pytest.mark.parametrize("model", [
+        "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+    ])
+    @pytest.mark.asyncio
+    async def test_gpt6_output_limit(self, monkeypatch, model):
         fake_settings = create_mock_settings("max")
         fake_settings.config.get = lambda key, default=None: 4096 if key == "max_output_tokens" else default
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
+        self._isolate_env(monkeypatch)
 
         with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
             completion.return_value = create_mock_acompletion_response()
-            await LiteLLMAIHandler().chat_completion(model="gpt-6-astra", system="system", user="user")
+            await LiteLLMAIHandler().chat_completion(model=model, system="system", user="user")
 
         kwargs = completion.call_args.kwargs
         assert kwargs["max_completion_tokens"] == 4096
         assert "max_tokens" not in kwargs
+
+    @pytest.mark.parametrize("model", [
+        "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+    ])
+    @pytest.mark.parametrize("prefix", ["", "openai/", "azure/", "azure/openai/"])
+    @pytest.mark.parametrize("suffix", ["", "_thinking"])
+    @pytest.mark.asyncio
+    async def test_gpt6_probe_uses_max_completion_tokens(self, monkeypatch, model, prefix, suffix):
+        fake_settings = create_mock_settings("medium")
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
+        self._isolate_env(monkeypatch)
+        completion = AsyncMock()
+
+        await LiteLLMAIHandler().probe_completion(
+            f"{prefix}{model}{suffix}", max_tokens=17, _completion=completion,
+        )
+
+        kwargs = completion.call_args.kwargs
+        provider = "azure/" if prefix.startswith("azure/") else "openai/"
+        assert kwargs["model"] == provider + model
+        assert kwargs["max_completion_tokens"] == 17
+        assert "max_tokens" not in kwargs
+
+    @pytest.mark.parametrize("model", [
+        "gpt-6-sol-custom",
+        "gpt-6-luna:latest",
+        "gpt-6-other",
+        "openai/vendor/gpt-6-sol",
+        "openrouter/openai/gpt-6-sol",
+        "ollama/gpt-6-luna",
+        "gpt-6-sol_thinking-extra",
+        # The dotted GPT-6.1 spelling must not widen the registry to undocumented tiers.
+        "gpt-6.1",
+        "gpt-6.1-luna",
+        "gpt-6.1-astra",
+        # The azure_ai/ and aiohttp_openai/ bridges admit Sol-tier ids only. Astra predates
+        # that list, so adding it there would silently change its request shape.
+        "azure_ai/gpt-6-astra",
+        "aiohttp_openai/gpt-6-astra",
+    ])
+    def test_gpt6_model_name_does_not_overmatch(self, model):
+        assert LiteLLMAIHandler._gpt6_model_name(model) is None
+
+    # The maintained registry, transcribed from the OpenAI model pages:
+    # https://developers.openai.com/api/docs/models/gpt-6-astra (no "none"),
+    # .../gpt-6.3-astra (no "none"), .../gpt-6-sol and .../gpt-6-luna (accept "none"),
+    # .../gpt-6.1-sol (no "none").
+    @pytest.mark.parametrize(("model", "accepts_none"), [
+        ("gpt-6-astra", False),
+        ("gpt-6.3-astra", False),
+        ("gpt-6-sol", True),
+        ("gpt-6-luna", True),
+        ("gpt-6.1-sol", False),
+    ])
+    def test_gpt6_none_effort_registry_matches_model_pages(self, model, accepts_none):
+        assert (model in GPT6_MODELS_WITHOUT_NONE_EFFORT) is not accepts_none
+
+    def test_gpt6_none_effort_registry_is_registered_subset(self):
+        """The native GPT-6 clamp in _chat_completion_with_retry reaches this registry through
+        _gpt6_model_name, which returns None for an id missing from GPT6_MODELS, so a member
+        registered only here never matches. An explicit openrouter.reasoning_effort bypasses
+        that native clamp and is clamped separately by _clamp_openrouter_reasoning_effort."""
+        assert set(GPT6_MODELS_WITHOUT_NONE_EFFORT) <= set(GPT6_MODELS)
+
+    @pytest.mark.parametrize("model", sorted(GPT6_MODELS_WITHOUT_NONE_EFFORT))
+    @pytest.mark.parametrize("azure", [False, True])
+    @pytest.mark.asyncio
+    async def test_gpt6_none_effort_is_clamped_for_models_without_it(self, monkeypatch, model, azure):
+        """A configured "none" must never reach a model whose page omits that level."""
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: create_mock_settings("none"))
+        self._isolate_env(monkeypatch)
+
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            handler = LiteLLMAIHandler()
+            handler.azure = azure
+            await handler.chat_completion(model=model, system="system", user="user")
+
+        kwargs = completion.call_args.kwargs
+        assert kwargs["reasoning_effort"] == ReasoningEffort.LOW.value
+        assert "extra_body" not in kwargs
+        assert "temperature" not in kwargs
+
+    @pytest.mark.parametrize(("model", "expected"), [
+        # GPT-6.1 Sol's page omits "none", so {"enabled": false} would silently turn a
+        # supported reasoning model into a non-reasoning one instead of clamping the level.
+        ("gpt-6.1-sol", {"effort": ReasoningEffort.LOW.value}),
+        # Control: GPT-6 Sol does accept "none", so its OpenRouter mapping is unchanged.
+        ("gpt-6-sol", {"enabled": False}),
+    ])
+    @pytest.mark.asyncio
+    async def test_gpt6_openrouter_inherited_none_effort_respects_model_support(
+        self, monkeypatch, model, expected
+    ):
+        """config.reasoning_effort="none" on an OpenRouter route must respect model support.
+
+        This test covers the inherited config source, where the native GPT-6 clamp runs
+        before the reasoning object is built. An explicit openrouter.reasoning_effort is a
+        separate setting that bypasses this native clamp; it is clamped separately by
+        _clamp_openrouter_reasoning_effort, covered in test_litellm_openrouter_controls.py.
+        """
+        fake_settings = create_mock_settings("none")
+        monkeypatch.setattr(fake_settings.litellm, "custom_llm_provider", "openrouter", raising=False)
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
+        self._isolate_env(monkeypatch)
+
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = create_mock_acompletion_response()
+            await LiteLLMAIHandler().chat_completion(
+                model=f"openrouter/openai/{model}", system="system", user="user",
+            )
+
+        kwargs = completion.call_args.kwargs
+        assert kwargs["extra_body"]["reasoning"] == expected
+        assert "reasoning_effort" not in kwargs
 
 
 class TestLiteLLMReasoningEffortGemini:
@@ -1058,7 +1600,7 @@ class TestLiteLLMReasoningEffortGemini:
         ]
 
         for model in gemini_models:
-            with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+            with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
                 mock_completion.return_value = create_mock_acompletion_response()
 
                 handler = LiteLLMAIHandler()
@@ -1070,14 +1612,85 @@ class TestLiteLLMReasoningEffortGemini:
                 assert call_kwargs["model"] == model, f"model mutated for {model}: {call_kwargs['model']}"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "configured_effort", "expected_effort"),
+        [
+            ("gemini/gemini-4-argon", "high", "high"),
+            ("vertex_ai/gemini-4-argon", "high", "high"),
+            ("gemini/gemini-4-argon", "xhigh", "high"),
+            ("vertex_ai/gemini-4-argon", "max", "high"),
+            ("gemini/gemini-4-hydrogen", "xhigh", "xhigh"),
+            ("vertex_ai/gemini-4-hydrogen", "xhigh", "xhigh"),
+            ("gemini/gemini-4-hydrogen", "max", "xhigh"),
+            ("vertex_ai/gemini-4-hydrogen", "minimal", "low"),
+        ],
+    )
+    async def test_gemini_4_bundled_models_get_normalized_reasoning_effort(
+        self, monkeypatch, mock_logger, model, configured_effort, expected_effort
+    ):
+        """Bundled Gemini 4 models receive normalized reasoning_effort through both provider prefixes.
+
+        Bare "gemini-4-argon" and "gemini-4-hydrogen" spellings are absent from litellm's bundled
+        cost map, so the probe leaves them on the no-effort path; the provider prefixes are the
+        documented ids.
+        """
+        fake_settings = create_mock_settings(configured_effort)
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
+        self._isolate_env(monkeypatch)
+
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
+            mock_completion.return_value = create_mock_acompletion_response()
+
+            handler = LiteLLMAIHandler()
+            await handler.chat_completion(model=model, system="test system", user="test user")
+
+            call_kwargs = mock_completion.call_args[1]
+            assert call_kwargs["reasoning_effort"] == expected_effort, f"failed for {model}"
+
+    @pytest.mark.parametrize(
+        ("model", "configured_effort", "expected_thinking_level"),
+        [
+            ("gemini/gemini-4-argon", "minimal", "low"),
+            ("gemini/gemini-4-argon", "high", "high"),
+            ("gemini/gemini-4-argon", "xhigh", "high"),
+            ("vertex_ai/gemini-4-argon", "max", "high"),
+            ("gemini/gemini-4-hydrogen", "minimal", "low"),
+            ("gemini/gemini-4-hydrogen", "xhigh", "xhigh"),
+            ("vertex_ai/gemini-4-hydrogen", "xhigh", "xhigh"),
+            ("vertex_ai/gemini-4-hydrogen", "max", "xhigh"),
+        ],
+    )
+    def test_gemini_4_clamped_efforts_map_cleanly_in_litellm(
+        self, model, configured_effort, expected_thinking_level
+    ):
+        """Clamped Gemini 4 efforts translate through LiteLLM's real provider mapper without error."""
+        provider_name, bare_model = model.split("/", 1)
+        handler = object.__new__(LiteLLMAIHandler)
+        resolved = handler._resolve_reasoning_effort(model, configured_effort)
+
+        provider_config = litellm.utils.ProviderConfigManager.get_provider_chat_config(
+            model=bare_model,
+            provider=litellm.LlmProviders(provider_name),
+        )
+        mapped = provider_config.map_openai_params(
+            non_default_params={"reasoning_effort": resolved},
+            optional_params={},
+            model=bare_model,
+            drop_params=False,
+        )
+        assert mapped["thinkingConfig"]["thinkingLevel"] == expected_thinking_level
+
+    @pytest.mark.asyncio
     async def test_non_listed_gemini_gets_no_reasoning_effort(self, monkeypatch, mock_logger):
         """A Gemini id the bundled cost map does not flag as reasoning-capable must not receive reasoning_effort.
 
         Locks in the deliberate 3.x exclusions: gemini-3.1-flash and gemini-3.5-pro
         are absent from litellm's bundled cost map, and gemini-3.1-pro resolves
         only under the deepinfra/google/ prefix, so the metadata probe's suffix
-        lookup never flags their native spellings. Do not re-add them without
-        checking the bundled registry first.
+        lookup never flags their native spellings. The bare "gemini-4-argon" and
+        "gemini-4-hydrogen" spellings join them because litellm registers only their
+        gemini/ and vertex_ai/ prefixed forms. Do not re-add them without checking
+        the bundled registry first.
         """
         fake_settings = create_mock_settings("low")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: fake_settings)
@@ -1089,8 +1702,10 @@ class TestLiteLLMReasoningEffortGemini:
             "gemini/gemini-3.1-flash",
             "gemini/gemini-3.1-pro",
             "gemini-3.5-pro",
+            "gemini-4-argon",
+            "gemini-4-hydrogen",
         ):
-            with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+            with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
                 mock_completion.return_value = create_mock_acompletion_response()
 
                 handler = LiteLLMAIHandler()
@@ -1107,7 +1722,7 @@ class TestLiteLLMReasoningEffortGemini:
         self._isolate_env(monkeypatch)
 
         # "my-gemini-2.5-pro" is not equal to and does not end with "/gemini-2.5-pro".
-        with patch('pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion', new_callable=AsyncMock) as mock_completion:
+        with patch(ACOMPLETION_PATCH_TARGET, new_callable=AsyncMock) as mock_completion:
             mock_completion.return_value = create_mock_acompletion_response()
 
             handler = LiteLLMAIHandler()
@@ -1311,6 +1926,51 @@ class TestLiteLLMReasoningEffortGrok:
         assert LiteLLMAIHandler._clamp_grok_reasoning_effort(model, configured) == expected
 
     @pytest.mark.parametrize(
+        ("model", "configured", "expected"),
+        [
+            ("gemini/gemini-3.7-flash", "none", "none"),
+            ("gemini/gemini-3.7-flash", "minimal", "low"),
+            ("vertex_ai/gemini-3.7-flash", "minimal", "low"),
+            ("openrouter/google/gemini-3.7-flash", "minimal", "low"),
+            ("gemini/gemini-3.8-flash", "none", "none"),
+            ("gemini/gemini-3.8-flash", "minimal", "low"),
+            ("vertex_ai/gemini-3.8-flash", "minimal", "low"),
+            ("openrouter/google/gemini-3.8-flash", "minimal", "low"),
+            ("openrouter/google/gemini-3.8-flash:nitro", "minimal", "low"),
+            # Gemini 4 Argon documents low/medium/high thinking levels, like 3.7/3.8 Flash.
+            ("gemini-4-argon", "minimal", "low"),
+            ("gemini/gemini-4-argon", "minimal", "low"),
+            ("vertex_ai/gemini-4-argon", "minimal", "low"),
+            ("gemini/gemini-4-argon", "none", "none"),
+            ("gemini/gemini-4-argon", "low", "low"),
+            ("gemini/gemini-4-argon", "high", "high"),
+            ("gemini/gemini-4-argon", "xhigh", "high"),
+            ("gemini/gemini-4-argon", "max", "high"),
+            ("gemini/gemini-3.7-flash", "xhigh", "high"),
+            ("gemini/gemini-3.8-flash", "max", "high"),
+            # Gemini 4 Hydrogen documents low/medium/high/xhigh thinking levels.
+            ("gemini-4-hydrogen", "minimal", "low"),
+            ("gemini/gemini-4-hydrogen", "minimal", "low"),
+            ("vertex_ai/gemini-4-hydrogen", "minimal", "low"),
+            ("openrouter/google/gemini-4-hydrogen:nitro", "minimal", "low"),
+            ("gemini/gemini-4-hydrogen", "none", "none"),
+            ("gemini/gemini-4-hydrogen", "low", "low"),
+            ("gemini/gemini-4-hydrogen", "high", "high"),
+            ("gemini/gemini-4-hydrogen", "xhigh", "xhigh"),
+            ("gemini/gemini-4-hydrogen", "max", "xhigh"),
+            ("vertex_ai/gemini-4-hydrogen", "max", "xhigh"),
+            ("gemini/gemini-3.7-flash", "low", "low"),
+            ("gemini/gemini-3.7-flash", "medium", "medium"),
+            ("gemini/gemini-3.7-flash", "high", "high"),
+            ("gemini/gemini-2.5-pro", "none", "none"),
+            ("gemini/gemini-2.5-pro", "minimal", "minimal"),
+        ],
+    )
+    def test_resolve_reasoning_effort_clamps_unsupported_gemini_levels(self, model, configured, expected):
+        handler = object.__new__(LiteLLMAIHandler)
+        assert handler._resolve_reasoning_effort(model, configured) == expected
+
+    @pytest.mark.parametrize(
         ("model", "effort"),
         [
             ("grok-4.5", "low"),
@@ -1378,7 +2038,9 @@ class TestLiteLLMReasoningEffortGrok:
         monkeypatch.setattr(
             litellm,
             "get_supported_openai_params",
-            lambda **kwargs: [] if kwargs["model"].endswith("grok-build-latest") else ["reasoning_effort"],
+            lambda **kwargs: ["temperature"]
+            if kwargs["model"].endswith("grok-build-latest")
+            else ["reasoning_effort", "temperature"],
         )
         call_kwargs = await self._run(monkeypatch, model, global_effort="low")
 
@@ -1426,7 +2088,11 @@ class TestLiteLLMReasoningEffortGrok:
         assert call_kwargs["reasoning_effort"] == "xhigh"
         assert call_kwargs["allowed_openai_params"] == ["reasoning_effort"]
         assert call_kwargs["custom_llm_provider"] == "openai"
-        probe.assert_called_once_with(model="grok-4.6", custom_llm_provider="openai")
+        assert "temperature" not in call_kwargs
+        assert any(
+            call.kwargs == {"model": "grok-4.6", "custom_llm_provider": "openai"}
+            for call in probe.call_args_list
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

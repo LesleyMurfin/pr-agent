@@ -1,22 +1,17 @@
 import os
 
 os.environ["AUTO_CAST_FOR_DYNACONF"] = "false"
-import json
 import logging
 import sys
-from enum import Enum
+from enum import StrEnum
 from string import Formatter
 
 from loguru import logger
 
 
-class LoggingFormat(str, Enum):
+class LoggingFormat(StrEnum):
     CONSOLE = "CONSOLE"
     JSON = "JSON"
-
-
-def json_format(record: dict) -> str:
-    return record["message"]
 
 
 def analytics_filter(record: dict) -> bool:
@@ -27,10 +22,35 @@ def inv_analytics_filter(record: dict) -> bool:
     return not record.get("extra", {}).get("analytics", False)
 
 
+_BOTOCORE_CREDENTIAL_REFRESH_WARNING = "Refreshing temporary credentials failed during %s refresh period."
+
+
+def _redact_botocore_credential_process_error(record: logging.LogRecord) -> bool:
+    """Omit credential_process stderr from Botocore refresh warnings."""
+    if record.name != "botocore.credentials" or record.msg != _BOTOCORE_CREDENTIAL_REFRESH_WARNING:
+        return True
+
+    if record.exc_info:
+        from botocore.exceptions import CredentialRetrievalError
+
+        error = record.exc_info[1]
+        if isinstance(error, CredentialRetrievalError) and error.kwargs.get("provider") == "custom-process":
+            record.exc_info = None
+            record.exc_text = None
+    return True
+
+
+def _install_botocore_credential_filter():
+    """Install the credential-process redaction filter once per process."""
+    logging.getLogger("botocore.credentials").addFilter(_redact_botocore_credential_process_error)
+
+
+_install_botocore_credential_filter()
+
+
 def setup_logger(level: str = "INFO", fmt: LoggingFormat = LoggingFormat.CONSOLE):
-    level: int = logging.getLevelName(level.upper())
-    if type(level) is not int:
-        level = logging.INFO
+    _install_botocore_credential_filter()
+    level = logging.getLevelNamesMapping().get(level.upper(), logging.INFO)
 
     if fmt == LoggingFormat.JSON and os.getenv("LOG_SANE", "0").lower() == "0":  # better debugging github_app
         logger.remove(None)
@@ -41,10 +61,19 @@ def setup_logger(level: str = "INFO", fmt: LoggingFormat = LoggingFormat.CONSOLE
             format="{message}",
             colorize=False,
             serialize=True,
+            diagnose=False,
+            backtrace=False,
         )
-    elif fmt == LoggingFormat.CONSOLE: # does not print the 'extra' fields
+    elif fmt == LoggingFormat.CONSOLE:  # does not print the 'extra' fields
         logger.remove(None)
-        logger.add(sys.stdout, level=level, colorize=True, filter=inv_analytics_filter)
+        logger.add(
+            sys.stdout,
+            level=level,
+            colorize=True,
+            filter=inv_analytics_filter,
+            diagnose=False,
+            backtrace=False,
+        )
 
     # Imported lazily so `from pr_agent.log import get_logger` does not pull
     # in config_loader while this package is still initializing. config_loader
@@ -62,6 +91,8 @@ def setup_logger(level: str = "INFO", fmt: LoggingFormat = LoggingFormat.CONSOLE
             format="{message}",
             colorize=False,
             serialize=True,
+            diagnose=False,
+            backtrace=False,
         )
 
     return logger

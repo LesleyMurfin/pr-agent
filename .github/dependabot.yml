@@ -15,10 +15,39 @@ updates:
         applies-to: version-updates
         patterns:
           - "*"
+        exclude-patterns:
+          - litellm
         update-types:
           - minor
           - patch
       python-major:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        exclude-patterns:
+          - litellm
+        update-types:
+          - major
+    commit-message:
+      prefix: chore(deps)
+
+  # Documentation site. The Docusaurus toolchain is the repository's only Node
+  # dependency surface; without this it would sit outside security updates.
+  - package-ecosystem: npm
+    directory: /docs
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      docs-minor-and-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      docs-major:
         applies-to: version-updates
         patterns:
           - "*"
